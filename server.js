@@ -786,6 +786,43 @@ app.get('/api/chat/messages', requireConfig, auth, subscriptionGuard, async (req
   }
 });
 
+
+// Chat xabari admin (CludeCRM) ga kelsa Bildirishnomalar sahifasiga
+// ham yoziladi — CRM FCM kuzatuvchisi shu qatordan telefonga push
+// yuboradi (ilova yopiq/ekran o'chiqda ham). Xato xabarni buzmaydi.
+async function notifyAdminChat(message) {
+  try {
+    if (!supabase || !message || !message.to || message.to.role !== 'admin') return;
+    const from = message.from || {};
+    const file = message.file || null;
+    const body = String(message.text || '').trim() || (file
+      ? (String(file.type || '').startsWith('image/') ? 'Rasm yubordi'
+        : String(file.type || '').startsWith('video/') ? 'Video yubordi'
+        : 'Fayl yubordi: ' + String(file.name || 'fayl'))
+      : 'Yangi xabar');
+    const now = new Date().toISOString();
+    const { error } = await supabase.from('notifications').insert({
+      id: crypto.randomUUID(),
+      recipientid: String(message.to.id),
+      recipientrole: 'admin_customer',
+      sentby: String(from.id || ''),
+      sentbyname: String(from.name || 'Chat'),
+      sentbyrole: String(from.role || ''),
+      title: String(from.name || 'Chat').slice(0, 200),
+      message: body.slice(0, 500),
+      type: 'chat_message',
+      isread: false,
+      isactive: true,
+      createdat: now,
+      updatedat: now,
+      expiresat: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString()
+    });
+    if (error) console.error('Chat notification yozilmadi:', error.message);
+  } catch (e) {
+    console.error('Chat notification yozilmadi:', e.message);
+  }
+}
+
 const chatLimiter = rateLimit({ windowMs: 60 * 1000, max: 120, standardHeaders: true, legacyHeaders: false,
   message: { success: false, message: 'Juda tez yuboryapsiz. Biroz kuting.' } });
 
@@ -809,6 +846,7 @@ app.post('/api/chat/messages', requireConfig, auth, subscriptionGuard, chatLimit
       readBy: [chatKey(me.role, me.id), me.id]
     };
     await saveChatMessages(ctx.parent._adminId, (list) => { list.push(message); });
+    await notifyAdminChat(message);
     return res.status(201).json({ success: true, message });
   } catch (e) {
     console.error('Chat send:', e.message);
