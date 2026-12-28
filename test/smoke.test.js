@@ -99,3 +99,31 @@ test('begona Origin 500 bermaydi, buzilgan JSON JSON xato qaytaradi', async () =
     assert.equal((await r2.json()).success, false);
   } finally { srv.close(); }
 });
+
+test('chat: kontakt statistikasi, unread va oxirgi xabar (parent roli)', () => {
+  const { chatContactStats, chatMessagesOf, chatValidateFile, chatIsReadBy } = require('../server');
+  const center = { telegramsettings: { chat: { messages: [
+    { id: 'm1', from: { role: 'admin', id: 'c1', name: 'Admin' }, to: { role: 'parent', id: 'p1', name: 'Ona' }, text: 'Salom', file: null, createdAt: '2026-12-28T10:00:00Z', readBy: ['admin:c1', 'c1'] },
+    { id: 'm2', from: { role: 'parent', id: 'p1', name: 'Ona' }, to: { role: 'teacher', id: 't1', name: 'Ustoz' }, text: 'Rahmat', file: null, createdAt: '2026-12-28T11:00:00Z', readBy: ['parent:p1', 'p1'] },
+    { id: 'm3', from: { role: 'parent', id: 'p2', name: 'Ota' }, to: { role: 'parent', id: 'p1', name: 'Ona' }, text: '', file: { url: 'https://x/y.pdf', name: 'y.pdf', type: 'application/pdf', size: 10 }, createdAt: '2026-12-28T12:00:00Z', readBy: ['p1'] },
+    { id: 'buzilgan' }
+  ] } } };
+  const messages = chatMessagesOf(center);
+  assert.equal(messages.length, 3);
+  const contacts = [
+    { role: 'admin', id: 'c1', name: 'Admin', avatar: null },
+    { role: 'teacher', id: 't1', name: 'Ustoz', avatar: null },
+    { role: 'parent', id: 'p2', name: 'Ota', avatar: null }
+  ];
+  const out = chatContactStats(contacts, messages, { role: 'parent', id: 'p1' });
+  // Eng yangi suhbat birinchi: p2 (fayl), keyin teacher, keyin admin
+  assert.deepEqual(out.map(c => c.role + ':' + c.id), ['parent:p2', 'teacher:t1', 'admin:c1']);
+  assert.equal(out[0].unread, 0); // readBy da oddiy id ham o'qilgan hisoblanadi
+  assert.equal(out[0].lastText, 'y.pdf');
+  assert.equal(out[2].unread, 1);
+  assert.equal(chatIsReadBy(messages[0], 'parent', 'p1'), false);
+  assert.equal(chatValidateFile(null), null);
+  assert.equal(chatValidateFile({ url: 'http://x/y', size: 1 }), undefined);
+  assert.equal(chatValidateFile({ url: 'https://x/y', size: 6 * 1024 * 1024 }), undefined);
+  assert.equal(chatValidateFile({ url: 'https://x/y.pdf', name: 'y.pdf', type: 'application/pdf', size: 10 }).name, 'y.pdf');
+});

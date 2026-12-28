@@ -4,6 +4,8 @@ const cors = require('cors');
 const helmet = require('helmet');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const crypto = require('crypto');
+const multer = require('multer');
 const rateLimit = require('express-rate-limit');
 const { createClient } = require('@supabase/supabase-js');
 
@@ -436,7 +438,7 @@ async function staffDashboard(staff) {
 }
 
 app.get('/', (req, res) => res.json({ success: true, service: 'CludeParentsBackend', configured: configured() }));
-app.get('/health', (req, res) => res.json({ success: true, configured: configured(), time: new Date().toISOString() }));
+app.get('/health', (req, res) => res.json({ success: true, configured: configured(), r2: r2Configured(), time: new Date().toISOString() }));
 
 const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 20, standardHeaders: true, legacyHeaders: false, skipSuccessfulRequests: true,
   message: { success: false, message: 'Juda ko‘p urinish. 15 daqiqadan keyin qayta urining.' } });
@@ -563,6 +565,313 @@ app.get('/api/parent/dashboard', requireConfig, auth, subscriptionGuard, async (
   }
 });
 
+// ===== Chat (CRM admin / o'qituvchi / o'quvchi / ota-ona umumiy) =====
+// Saqlash: markaz qatoridagi telegramsettings.chat.messages JSON
+// ro'yxati (CRM/teacher/student panellari ham shu joyni o'qiydi),
+// so'nggi 1000 xabar. Xabar: {id, centerId, from:{role,id,name},
+// to:{role,id,name}, text, file:{url,name,type,size}|null, createdAt,
+// readBy:['role:id','id']}. Ota-ona role='parent', id = parents JSON
+// ichidagi id. Kontaktlar: admin, o'qituvchilar, o'quvchilar va boshqa
+// ota-onalar — faqat o'z markazi.
+const CHAT_ROLES = ['admin', 'teacher', 'student', 'parent'];
+const chatKey = (role, id) => role + ':' + String(id);
+function settingsOf(center) {
+  let s = pick(center || {}, 'telegramsettings', 'telegramSettings') || {};
+  if (typeof s === 'string') { try { s = JSON.parse(s) || {}; } catch { s = {}; } }
+  return (s && typeof s === 'object' && !Array.isArray(s)) ? s : {};
+}
+function chatMessagesOf(center) {
+  const chat = settingsOf(center).chat;
+  const list = chat && Array.isArray(chat.messages) ? chat.messages : [];
+  return list.filter(m => m && typeof m === 'object' && m.id && m.from && m.to).slice(-1000);
+}
+function chatIsReadBy(msg, role, id) {
+  const rb = Array.isArray(msg.readBy) ? msg.readBy.map(String) : [];
+  return rb.includes(chatKey(role, id)) || rb.includes(String(id));
+}
+function chatMarkRead(msg, role, id) {
+  if (!Array.isArray(msg.readBy)) msg.readBy = [];
+  let changed = false;
+  for (const key of [chatKey(role, id), String(id)]) {
+    if (!msg.readBy.map(String).includes(key)) { msg.readBy.push(key); changed = true; }
+  }
+  return changed;
+}
+// Yozuvlar shu jarayon ichida navbat bilan + har safar yangi o'qib
+// merge: parallel yozilgan boshqa kalitlar (imtihon, ota-onalar...)
+// va xabarlar bir-birini o'chirib yubormaydi.
+const chatWriteQueues = new Map();
+function chatWrite(centerId, fn) {
+  const prev = chatWriteQueues.get(centerId) || Promise.resolve();
+  const run = prev.catch(() => {}).then(fn);
+  chatWriteQueues.set(centerId, run.catch(() => {}));
+  return run;
+}
+async function saveChatMessages(centerId, mutate) {
+  return chatWrite(String(centerId), async () => {
+    const fresh = await one('admincustomers', centerId);
+    if (!fresh) throw new Error('Markaz topilmadi.');
+    const settings = settingsOf(fresh);
+    const messages = chatMessagesOf(fresh);
+    const result = mutate(messages);
+    if (result === false) return { messages, changed: false };
+    const next = messages.slice(-1000);
+    const chat = { ...(settings.chat && typeof settings.chat === 'object' ? settings.chat : {}), messages: next };
+    const { error } = await supabase.from('admincustomers')
+      .update({ telegramsettings: { ...settings, chat }, updatedat: new Date().toISOString() })
+      .eq('id', String(centerId));
+    if (error) throw new Error(error.message);
+    return { messages: next, changed: true };
+  });
+}
+async function chatRows(table, adminId) {
+  try {
+    return await rows(table, q => q.eq('admincustomerid', String(adminId)));
+  } catch {
+    return (await rowsAll(table)).filter(r => String(adminOf(r) || '') === String(adminId));
+  }
+}
+function chatPersonName(row) {
+  return String(pick(row, 'fullname', 'fullName', 'name', 'full_name', 'fish', 'fio', 'display_name', 'displayName', 'ism', 'username') || '').trim();
+}
+// Sessiyadagi ota-ona hali ham mavjud va parol/telefon o'zgarmaganini
+// tekshiradi (dashboard bilan bir xil qoida).
+async function currentParent(req, res) {
+  const parent = await findParentById(req.parent.parentId, req.parent.parentAdminId);
+  if (!parent) {
+    res.status(401).json({ success: false, message: 'Foydalanuvchi topilmadi.' });
+    return null;
+  }
+  if (Number(req.parent.pv || 0) !== Number(parent.tokenVersion || 0)) {
+    res.status(401).json({ success: false, message: 'Sessiya tugagan. Qayta kiring.' });
+    return null;
+  }
+  return parent;
+}
+async function chatContactsData(parent) {
+  const adminId = String(parent._adminId || '');
+  const [center, teachers, students] = await Promise.all([
+    one('admincustomers', adminId),
+    chatRows('teachers', adminId),
+    chatRows('students', adminId)
+  ]);
+  if (!center) return null;
+  const settings = settingsOf(center);
+  const centerName = pick(center, 'schoolname', 'brandname', 'fullname', 'fullName') || settings.brandName || 'CludeCRM';
+  const contacts = [{
+    role: 'admin', id: idOf(center),
+    name: chatPersonName(center) || centerName || 'Admin',
+    avatar: center.avatar || center.logo || settings.brandLogo || null
+  }];
+  teachers
+    .filter(x => String(adminOf(x) || '') === adminId)
+    .forEach(x => contacts.push({ role: 'teacher', id: idOf(x), name: chatPersonName(x) || "O'qituvchi", avatar: x.avatar || null }));
+  students
+    .filter(x => String(adminOf(x) || '') === adminId)
+    .forEach(x => contacts.push({ role: 'student', id: idOf(x), name: chatPersonName(x) || "O'quvchi", avatar: x.avatar || null }));
+  parentsOfCenter(center)
+    .filter(p => String(p.id) !== String(parent.id))
+    .forEach(p => contacts.push({ role: 'parent', id: String(p.id), name: String(p.fullName || '').trim() || 'Ota-ona', avatar: p.photo || null }));
+  return { center, contacts };
+}
+function chatContactStats(contacts, messages, me) {
+  const myKey = chatKey(me.role, me.id);
+  const byKey = new Map(contacts.map(c => [chatKey(c.role, c.id),
+    { ...c, unread: 0, lastText: '', lastMessage: null, lastAt: null }]));
+  for (const m of messages) {
+    const fromKey = chatKey(m.from.role, m.from.id);
+    const toKey = chatKey(m.to.role, m.to.id);
+    let otherKey = null;
+    if (fromKey === myKey) otherKey = toKey;
+    else if (toKey === myKey) otherKey = fromKey;
+    if (!otherKey || !byKey.has(otherKey)) continue;
+    const c = byKey.get(otherKey);
+    if (toKey === myKey && !chatIsReadBy(m, me.role, me.id)) c.unread += 1;
+    if (!c.lastAt || String(m.createdAt || '') >= String(c.lastAt)) {
+      c.lastAt = m.createdAt || null;
+      c.lastText = m.text || (m.file ? (m.file.name || 'Fayl') : '');
+      c.lastMessage = {
+        text: m.text || '', file: m.file || null, createdAt: m.createdAt || null,
+        fromMe: fromKey === myKey
+      };
+    }
+  }
+  const roleOrder = { admin: 0, teacher: 1, student: 2, parent: 3 };
+  return [...byKey.values()].sort((a, b) =>
+    String(b.lastAt || '').localeCompare(String(a.lastAt || '')) ||
+    roleOrder[a.role] - roleOrder[b.role] ||
+    a.name.localeCompare(b.name));
+}
+function chatValidateFile(file) {
+  if (!file) return null;
+  if (typeof file !== 'object') return undefined;
+  const url = String(file.url || '').trim();
+  if (!/^https:\/\//i.test(url) || url.length > 1000) return undefined;
+  const size = Number(file.size) || 0;
+  if (size < 0 || size > 5 * 1024 * 1024) return undefined;
+  return {
+    url,
+    name: String(file.name || 'fayl').slice(0, 200),
+    type: String(file.type || 'application/octet-stream').slice(0, 100),
+    size
+  };
+}
+async function chatTarget(req, res, role, id) {
+  const parent = await currentParent(req, res);
+  if (!parent) return null;
+  if (!CHAT_ROLES.includes(role) || !id) {
+    res.status(400).json({ success: false, message: 'Suhbatdosh tanlanmadi.' });
+    return null;
+  }
+  if (role === 'parent' && String(id) === String(parent.id)) {
+    res.status(400).json({ success: false, message: "O'zingiz bilan yozisha olmaysiz." });
+    return null;
+  }
+  const data = await chatContactsData(parent);
+  if (!data) { res.status(404).json({ success: false, message: 'Markaz topilmadi.' }); return null; }
+  const contact = data.contacts.find(c => c.role === role && String(c.id) === String(id));
+  if (!contact) {
+    res.status(404).json({ success: false, message: 'Suhbatdosh topilmadi.' });
+    return null;
+  }
+  return { parent, center: data.center, contact };
+}
+const chatMe = parent => ({ role: 'parent', id: String(parent.id), name: String(parent.fullName || '').trim() || 'Ota-ona' });
+
+app.get('/api/chat/contacts', requireConfig, auth, subscriptionGuard, async (req, res) => {
+  try {
+    const parent = await currentParent(req, res);
+    if (!parent) return;
+    const data = await chatContactsData(parent);
+    if (!data) return res.status(404).json({ success: false, message: 'Markaz topilmadi.' });
+    const me = chatMe(parent);
+    const contacts = chatContactStats(data.contacts, chatMessagesOf(data.center), me);
+    return res.json({
+      success: true, me, contacts,
+      unreadTotal: contacts.reduce((s, c) => s + c.unread, 0)
+    });
+  } catch (e) {
+    console.error('Chat contacts:', e.message);
+    res.status(500).json({ success: false, message: "Ma'lumot yuklanmadi." });
+  }
+});
+
+app.get('/api/chat/messages', requireConfig, auth, subscriptionGuard, async (req, res) => {
+  try {
+    const role = String(req.query.role || '');
+    const id = String(req.query.id || '');
+    const ctx = await chatTarget(req, res, role, id);
+    if (!ctx) return;
+    const me = chatMe(ctx.parent);
+    const myKey = chatKey(me.role, me.id);
+    const otherKey = chatKey(role, id);
+    // Ochilgan suhbatdagi kelgan xabarlar o'qilgan deb belgilanadi.
+    const { messages } = await saveChatMessages(ctx.parent._adminId, (list) => {
+      let changed = false;
+      for (const m of list) {
+        if (chatKey(m.to.role, m.to.id) === myKey && chatKey(m.from.role, m.from.id) === otherKey) {
+          if (chatMarkRead(m, me.role, me.id)) changed = true;
+        }
+      }
+      return changed;
+    });
+    const thread = messages.filter(m => {
+      const a = chatKey(m.from.role, m.from.id), b = chatKey(m.to.role, m.to.id);
+      return (a === myKey && b === otherKey) || (a === otherKey && b === myKey);
+    }).sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+    return res.json({ success: true, me, contact: ctx.contact, messages: thread });
+  } catch (e) {
+    console.error('Chat messages:', e.message);
+    res.status(500).json({ success: false, message: "Ma'lumot yuklanmadi." });
+  }
+});
+
+const chatLimiter = rateLimit({ windowMs: 60 * 1000, max: 120, standardHeaders: true, legacyHeaders: false,
+  message: { success: false, message: 'Juda tez yuboryapsiz. Biroz kuting.' } });
+
+app.post('/api/chat/messages', requireConfig, auth, subscriptionGuard, chatLimiter, async (req, res) => {
+  try {
+    const role = String((req.body && req.body.toRole) || '');
+    const id = String((req.body && req.body.toId) || '');
+    const text = String((req.body && req.body.text) || '').trim().slice(0, 4000);
+    const file = chatValidateFile(req.body && req.body.file);
+    if (file === undefined) return res.status(400).json({ success: false, message: 'Fayl noto‘g‘ri.' });
+    if (!text && !file) return res.status(400).json({ success: false, message: 'Xabar bo‘sh.' });
+    const ctx = await chatTarget(req, res, role, id);
+    if (!ctx) return;
+    const me = chatMe(ctx.parent);
+    const message = {
+      id: crypto.randomUUID(),
+      centerId: String(ctx.parent._adminId || ''),
+      from: me,
+      to: { role, id: String(id), name: ctx.contact.name },
+      text, file, createdAt: new Date().toISOString(),
+      readBy: [chatKey(me.role, me.id), me.id]
+    };
+    await saveChatMessages(ctx.parent._adminId, (list) => { list.push(message); });
+    return res.status(201).json({ success: true, message });
+  } catch (e) {
+    console.error('Chat send:', e.message);
+    res.status(500).json({ success: false, message: 'Xabar yuborilmadi.' });
+  }
+});
+
+// Fayl yuklash: R2 (teacher backend bilan bir xil R2_* envlar).
+const R2_ENV = ['R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_ACCOUNT_ID', 'R2_BUCKET_NAME', 'R2_PUBLIC_URL'];
+const r2Configured = () => R2_ENV.every(k => process.env[k]);
+let s3 = null;
+function r2Client() {
+  if (!r2Configured()) return null;
+  if (!s3) {
+    const { S3Client } = require('@aws-sdk/client-s3');
+    s3 = new S3Client({
+      region: 'auto',
+      endpoint: `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+      credentials: { accessKeyId: process.env.R2_ACCESS_KEY_ID, secretAccessKey: process.env.R2_SECRET_ACCESS_KEY }
+    });
+  }
+  return s3;
+}
+async function uploadToR2(buffer, key, contentType) {
+  const client = r2Client();
+  if (!client) throw new Error('R2 ulanmagan: serverga R2_* env qo‘shish kerak.');
+  const { PutObjectCommand } = require('@aws-sdk/client-s3');
+  await client.send(new PutObjectCommand({
+    Bucket: process.env.R2_BUCKET_NAME, Key: key, Body: buffer,
+    ContentType: contentType, CacheControl: 'public, max-age=31536000'
+  }), { abortSignal: AbortSignal.timeout(20000) });
+  return `${String(process.env.R2_PUBLIC_URL).replace(/\/$/, '')}/${key}`;
+}
+const uploadChatFile = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
+app.post('/api/chat/upload', requireConfig, auth, subscriptionGuard, chatLimiter, (req, res) => {
+  uploadChatFile.single('file')(req, res, async (err) => {
+    try {
+      if (err) return res.status(400).json({ success: false, message: 'Fayl hajmi 5 MB dan oshmasligi kerak!' });
+      const parent = await currentParent(req, res);
+      if (!parent) return;
+      if (!r2Configured()) return res.status(503).json({ success: false, message: 'R2 ulanmagan!' });
+      if (!req.file || !req.file.buffer.length) return res.status(400).json({ success: false, message: 'Fayl tanlanmadi!' });
+      const type = String(req.file.mimetype || 'application/octet-stream').toLowerCase();
+      if (['text/html', 'image/svg+xml', 'text/javascript', 'application/javascript'].includes(type)) {
+        return res.status(400).json({ success: false, message: 'Bu turdagi fayl yuborib bo‘lmaydi.' });
+      }
+      const origName = String(req.file.originalname || 'fayl').slice(0, 200);
+      const extMatch = origName.match(/\.([a-z0-9]{1,10})$/i);
+      const ext = extMatch ? extMatch[1].toLowerCase() : 'bin';
+      if (['html', 'htm', 'svg', 'js', 'mjs', 'exe', 'bat', 'cmd', 'sh', 'php', 'jsp', 'asp', 'aspx'].includes(ext)) {
+        return res.status(400).json({ success: false, message: 'Bu turdagi fayl yuborib bo‘lmaydi.' });
+      }
+      const key = `chat/${parent._adminId}/${parent.id}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
+      const url = await uploadToR2(req.file.buffer, key, type);
+      const file = { url, name: origName, type, size: req.file.buffer.length };
+      return res.json({ success: true, ...file, file });
+    } catch (e) {
+      console.error('Chat upload:', e.message);
+      res.status(500).json({ success: false, message: 'Fayl yuklanmadi.' });
+    }
+  });
+});
+
 app.use((req, res) => res.status(404).json({ success: false, message: 'Topilmadi.' }));
 // Buzilgan JSON ham HTML emas, JSON xato qaytarsin.
 app.use((err, req, res, next) => {
@@ -580,3 +889,7 @@ module.exports.parentsOfCenter = parentsOfCenter;
 module.exports.subscriptionBlock = subscriptionBlock;
 module.exports.studentExams = studentExams;
 module.exports.dedupeLessons = dedupeLessons;
+module.exports.chatMessagesOf = chatMessagesOf;
+module.exports.chatContactStats = chatContactStats;
+module.exports.chatValidateFile = chatValidateFile;
+module.exports.chatIsReadBy = chatIsReadBy;
