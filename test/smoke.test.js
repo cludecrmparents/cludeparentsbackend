@@ -124,7 +124,8 @@ test('chat: kontakt statistikasi, unread va oxirgi xabar (parent roli)', () => {
   assert.equal(chatIsReadBy(messages[0], 'parent', 'p1'), false);
   assert.equal(chatValidateFile(null), null);
   assert.equal(chatValidateFile({ url: 'http://x/y', size: 1 }), undefined);
-  assert.equal(chatValidateFile({ url: 'https://x/y', size: 6 * 1024 * 1024 }), undefined);
+  assert.equal(chatValidateFile({ url: 'https://x/y', size: 11 * 1024 * 1024 }), undefined);
+  assert.ok(chatValidateFile({ url: 'https://x/y', size: 10 * 1024 * 1024 }));
   assert.equal(chatValidateFile({ url: 'https://x/y.pdf', name: 'y.pdf', type: 'application/pdf', size: 10 }).name, 'y.pdf');
 });
 

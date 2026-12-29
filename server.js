@@ -702,13 +702,14 @@ function chatContactStats(contacts, messages, me) {
     roleOrder[a.role] - roleOrder[b.role] ||
     a.name.localeCompare(b.name));
 }
+const CHAT_MAX_FILE_SIZE = 10 * 1024 * 1024;
 function chatValidateFile(file) {
   if (!file) return null;
   if (typeof file !== 'object') return undefined;
   const url = String(file.url || '').trim();
   if (!/^https:\/\//i.test(url) || url.length > 1000) return undefined;
   const size = Number(file.size) || 0;
-  if (size < 0 || size > 5 * 1024 * 1024) return undefined;
+  if (size < 0 || size > CHAT_MAX_FILE_SIZE) return undefined;
   return {
     url,
     name: String(file.name || 'fayl').slice(0, 200),
@@ -870,38 +871,49 @@ function r2Client() {
   }
   return s3;
 }
-async function uploadToR2(buffer, key, contentType) {
+async function uploadToR2(buffer, key, contentType, contentDisposition) {
   const client = r2Client();
   if (!client) throw new Error('R2 ulanmagan: serverga R2_* env qo‘shish kerak.');
   const { PutObjectCommand } = require('@aws-sdk/client-s3');
   await client.send(new PutObjectCommand({
     Bucket: process.env.R2_BUCKET_NAME, Key: key, Body: buffer,
-    ContentType: contentType, CacheControl: 'public, max-age=31536000'
+    ContentType: contentType, CacheControl: 'public, max-age=31536000',
+    ...(contentDisposition ? { ContentDisposition: contentDisposition } : {})
   }), { abortSignal: AbortSignal.timeout(20000) });
   return `${String(process.env.R2_PUBLIC_URL).replace(/\/$/, '')}/${key}`;
 }
-const uploadChatFile = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
+// Har qanday fayl yuboriladi (10 MB gacha). Brauzerda ochilsa xavfli
+// turlar (html/svg/js/exe...) taqiqlanmaydi, lekin R2 ga
+// application/octet-stream + attachment sifatida saqlanadi —
+// bosilganda sahifa bo'lib ochilmaydi, yuklab olinadi.
+const CHAT_DOWNLOAD_EXTS = ['html', 'htm', 'xhtml', 'svg', 'xml', 'js', 'mjs', 'exe', 'bat', 'cmd', 'sh', 'ps1', 'vbs', 'wsf', 'hta', 'jar', 'com', 'msi', 'dll', 'php', 'jsp', 'asp', 'aspx'];
+const CHAT_DOWNLOAD_TYPES = ['text/html', 'image/svg+xml', 'text/javascript', 'application/javascript', 'application/x-msdownload', 'application/x-sh', 'text/x-shellscript'];
+function chatFileDisposition(name) {
+  const safe = String(name || 'fayl').replace(/["\\\r\n]/g, '_');
+  const ascii = safe.replace(/[^\x20-\x7e]/g, '_');
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(safe)}`;
+}
+const uploadChatFile = multer({ storage: multer.memoryStorage(), limits: { fileSize: CHAT_MAX_FILE_SIZE } });
 app.post('/api/chat/upload', requireConfig, auth, subscriptionGuard, chatLimiter, (req, res) => {
   uploadChatFile.single('file')(req, res, async (err) => {
     try {
-      if (err) return res.status(400).json({ success: false, message: 'Fayl hajmi 5 MB dan oshmasligi kerak!' });
+      if (err) return res.status(400).json({ success: false, message: 'Fayl hajmi 10 MB dan oshmasligi kerak!' });
       const parent = await currentParent(req, res);
       if (!parent) return;
       if (!r2Configured()) return res.status(503).json({ success: false, message: 'R2 ulanmagan!' });
       if (!req.file || !req.file.buffer.length) return res.status(400).json({ success: false, message: 'Fayl tanlanmadi!' });
       const type = String(req.file.mimetype || 'application/octet-stream').toLowerCase();
-      if (['text/html', 'image/svg+xml', 'text/javascript', 'application/javascript'].includes(type)) {
-        return res.status(400).json({ success: false, message: 'Bu turdagi fayl yuborib bo‘lmaydi.' });
-      }
       const origName = String(req.file.originalname || 'fayl').slice(0, 200);
       const extMatch = origName.match(/\.([a-z0-9]{1,10})$/i);
       const ext = extMatch ? extMatch[1].toLowerCase() : 'bin';
-      if (['html', 'htm', 'svg', 'js', 'mjs', 'exe', 'bat', 'cmd', 'sh', 'php', 'jsp', 'asp', 'aspx'].includes(ext)) {
-        return res.status(400).json({ success: false, message: 'Bu turdagi fayl yuborib bo‘lmaydi.' });
-      }
+      const asDownload = CHAT_DOWNLOAD_EXTS.includes(ext) || CHAT_DOWNLOAD_TYPES.includes(type);
+      const isMedia = !asDownload && (type.startsWith('image/') || type.startsWith('video/'));
+      const storedType = asDownload ? 'application/octet-stream' : type;
       const key = `chat/${parent._adminId}/${parent.id}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
-      const url = await uploadToR2(req.file.buffer, key, type);
-      const file = { url, name: origName, type, size: req.file.buffer.length };
+      // Rasm/video joyida ochiladi, qolgan fayl bosilganda yuklab olinadi.
+      const url = await uploadToR2(req.file.buffer, key, storedType,
+        isMedia ? null : chatFileDisposition(origName));
+      const file = { url, name: origName, type: storedType, size: req.file.buffer.length };
       return res.json({ success: true, ...file, file });
     } catch (e) {
       console.error('Chat upload:', e.message);
@@ -992,6 +1004,8 @@ module.exports.dedupeLessons = dedupeLessons;
 module.exports.chatMessagesOf = chatMessagesOf;
 module.exports.chatContactStats = chatContactStats;
 module.exports.chatValidateFile = chatValidateFile;
+module.exports.CHAT_MAX_FILE_SIZE = CHAT_MAX_FILE_SIZE;
+module.exports.chatFileDisposition = chatFileDisposition;
 module.exports.chatIsReadBy = chatIsReadBy;
 module.exports.mergeParentFcmToken = mergeParentFcmToken;
 module.exports.parentsFcmConfig = parentsFcmConfig;
