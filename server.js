@@ -910,6 +910,68 @@ app.post('/api/chat/upload', requireConfig, auth, subscriptionGuard, chatLimiter
   });
 });
 
+
+// ---- Ota-ona Android ilovasi FCM (push) ----
+// Ilova Firebase sozlamasini shu yerdan oladi (maxfiy emas).
+// Envlar: FCM_PROJECT_ID, FCM_SENDER_ID, FCM_API_KEY va ota-ona
+// ilovasi uchun FCM_PARENTS_ANDROID_APP_ID (Firebase consolida
+// uz.cludecrm.parents ro'yxatdan o'tgach beriladi; bo'lmasa
+// FCM_ANDROID_APP_ID ishlatiladi). Env bo'lmasa ilova CRM
+// backendning fcm-config iga qaytadi.
+function parentsFcmConfig() {
+  const projectId = process.env.FCM_PROJECT_ID || '';
+  const senderId = process.env.FCM_SENDER_ID || '';
+  const appId = process.env.FCM_PARENTS_ANDROID_APP_ID || process.env.FCM_ANDROID_APP_ID || '';
+  const apiKey = process.env.FCM_API_KEY || '';
+  if (!projectId || !senderId || !appId || !apiKey) return null;
+  return { projectId, senderId, appId, apiKey };
+}
+app.get('/api/parent/fcm-config', (req, res) => {
+  const cfg = parentsFcmConfig();
+  res.json({ success: true, configured: !!cfg, config: cfg });
+});
+
+// Token markaz sozlamasida saqlanadi:
+// telegramsettings.parentFcmTokens = { [parentId]: [{token, updatedAt}] }
+// Pushni CRM backend kuzatuvchisi yuboradi (chat xabari ota-onaga
+// kelganda), shuning uchun bu yerda service account kerak emas.
+function mergeParentFcmToken(settings, parentId, token, nowIso) {
+  const st = (settings && typeof settings === 'object' && !Array.isArray(settings)) ? settings : {};
+  const all = (st.parentFcmTokens && typeof st.parentFcmTokens === 'object' && !Array.isArray(st.parentFcmTokens))
+    ? { ...st.parentFcmTokens } : {};
+  const prev = Array.isArray(all[String(parentId)]) ? all[String(parentId)] : [];
+  all[String(parentId)] = prev
+    .filter(t => (typeof t === 'string' ? t : t && t.token) !== token)
+    .concat([{ token, updatedAt: nowIso || new Date().toISOString() }])
+    .slice(-10); // eng ko'pi 10 qurilma
+  return { ...st, parentFcmTokens: all };
+}
+app.post('/api/parent/fcm-token', requireConfig, auth, subscriptionGuard, async (req, res) => {
+  try {
+    const token = String((req.body && req.body.token) || '').trim();
+    if (token.length < 20 || token.length > 500) {
+      return res.status(400).json({ success: false, message: 'Token xato.' });
+    }
+    const parent = await currentParent(req, res);
+    if (!parent) return;
+    const centerId = String(parent._adminId || req.parent.parentAdminId || '');
+    // Chat yozuvi bilan bir vaqtda tushib qolmasligi uchun navbatda.
+    await chatWrite(centerId, async () => {
+      const fresh = await one('admincustomers', centerId);
+      if (!fresh) throw new Error('Markaz topilmadi.');
+      const next = mergeParentFcmToken(settingsOf(fresh), parent.id, token);
+      const { error } = await supabase.from('admincustomers')
+        .update({ telegramsettings: next, updatedat: new Date().toISOString() })
+        .eq('id', centerId);
+      if (error) throw new Error(error.message);
+    });
+    return res.json({ success: true });
+  } catch (e) {
+    console.error('Parent FCM token:', e.message);
+    return res.status(500).json({ success: false, message: 'Token saqlanmadi.' });
+  }
+});
+
 app.use((req, res) => res.status(404).json({ success: false, message: 'Topilmadi.' }));
 // Buzilgan JSON ham HTML emas, JSON xato qaytarsin.
 app.use((err, req, res, next) => {
@@ -931,3 +993,5 @@ module.exports.chatMessagesOf = chatMessagesOf;
 module.exports.chatContactStats = chatContactStats;
 module.exports.chatValidateFile = chatValidateFile;
 module.exports.chatIsReadBy = chatIsReadBy;
+module.exports.mergeParentFcmToken = mergeParentFcmToken;
+module.exports.parentsFcmConfig = parentsFcmConfig;

@@ -127,3 +127,12 @@ test('chat: kontakt statistikasi, unread va oxirgi xabar (parent roli)', () => {
   assert.equal(chatValidateFile({ url: 'https://x/y', size: 6 * 1024 * 1024 }), undefined);
   assert.equal(chatValidateFile({ url: 'https://x/y.pdf', name: 'y.pdf', type: 'application/pdf', size: 10 }).name, 'y.pdf');
 });
+
+test('parent FCM token merge: dedupe va boshqa kalitlar saqlanadi', () => {
+  const { mergeParentFcmToken } = require('../server');
+  let next = mergeParentFcmToken({ chat: { messages: [] } }, 'p1', 'token-aaaaaaaaaaaaaaaaaaaa');
+  assert.equal(next.parentFcmTokens.p1.length, 1);
+  assert.deepEqual(next.chat, { messages: [] });
+  next = mergeParentFcmToken(next, 'p1', 'token-aaaaaaaaaaaaaaaaaaaa');
+  assert.equal(next.parentFcmTokens.p1.length, 1);
+});
