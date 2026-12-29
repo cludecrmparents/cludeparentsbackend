@@ -148,3 +148,50 @@ test('parent FCM token merge: dedupe va boshqa kalitlar saqlanadi', () => {
   next = mergeParentFcmToken(next, 'p1', 'token-aaaaaaaaaaaaaaaaaaaa');
   assert.equal(next.parentFcmTokens.p1.length, 1);
 });
+
+test('chat o‘chirish: ids tekshiruvi (bo‘sh/50 dan ko‘p = rad, dublikat yig‘iladi)', () => {
+  const { chatDeleteIds } = require('../server');
+  assert.equal(chatDeleteIds(null), null);
+  assert.equal(chatDeleteIds({}), null);
+  assert.equal(chatDeleteIds({ ids: [] }), null);
+  assert.equal(chatDeleteIds({ ids: 'm1' }), null);
+  assert.equal(chatDeleteIds({ ids: Array.from({ length: 51 }, (_, i) => 'm' + i) }), null);
+  assert.deepEqual(chatDeleteIds({ ids: ['m1', ' m2 ', 'm1', '', null] }), ['m1', 'm2']);
+  assert.equal(chatDeleteIds({ ids: Array.from({ length: 50 }, (_, i) => 'm' + i) }).length, 50);
+});
+
+test('chat o‘chirish: faqat o‘zi qatnashgan, o‘z markazi xabari o‘chadi', () => {
+  const { chatMessageDeletable } = require('../server');
+  const mine = { id: 'm1', centerId: 'c1', from: { role: 'parent', id: 'p1' }, to: { role: 'admin', id: 'c1' } };
+  const incoming = { id: 'm2', centerId: 'c1', from: { role: 'teacher', id: 't1' }, to: { role: 'parent', id: 'p1' } };
+  const others = { id: 'm3', centerId: 'c1', from: { role: 'parent', id: 'p2' }, to: { role: 'admin', id: 'c1' } };
+  const otherCenter = { id: 'm4', centerId: 'c2', from: { role: 'parent', id: 'p1' }, to: { role: 'admin', id: 'c2' } };
+  assert.equal(chatMessageDeletable(mine, 'p1', 'c1'), true);
+  assert.equal(chatMessageDeletable(incoming, 'p1', 'c1'), true);
+  assert.equal(chatMessageDeletable(others, 'p1', 'c1'), false);
+  assert.equal(chatMessageDeletable(otherCenter, 'p1', 'c1'), false);
+  assert.equal(chatMessageDeletable(null, 'p1', 'c1'), false);
+});
+
+test('chat o‘chirish: R2 kaliti faqat o‘z markazi chat fayli uchun olinadi', () => {
+  const { r2ChatKeyFromUrl } = require('../server');
+  const pub = 'https://pub.example.r2.dev';
+  assert.equal(r2ChatKeyFromUrl(pub + '/chat/c1/p1_1_ab.jpg', pub, 'c1'), 'chat/c1/p1_1_ab.jpg');
+  assert.equal(r2ChatKeyFromUrl(pub + '/chat/c2/p1_1_ab.jpg', pub, 'c1'), null);
+  assert.equal(r2ChatKeyFromUrl(pub + '/avatars/p1.jpg', pub, 'c1'), null);
+  assert.equal(r2ChatKeyFromUrl('https://evil.example/chat/c1/x.jpg', pub, 'c1'), null);
+  assert.equal(r2ChatKeyFromUrl('', pub, 'c1'), null);
+});
+
+test('chat o‘chirish route mavjud (404 emas; envsiz 503)', async () => {
+  const app = require('../server');
+  const srv = app.listen(0);
+  try {
+    const r = await fetch(`http://127.0.0.1:${srv.address().port}/api/chat/messages/delete`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: ['m1'] })
+    });
+    assert.notEqual(r.status, 404);
+    assert.equal((await r.json()).success, false);
+  } finally { srv.close(); }
+});

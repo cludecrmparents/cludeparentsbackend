@@ -748,6 +748,40 @@ async function chatTarget(req, res, role, id) {
 }
 const chatMe = parent => ({ role: 'parent', id: String(parent.id), name: String(parent.fullName || '').trim() || 'Ota-ona' });
 
+// Belgilab o'chirish: bir martada ko'pi bilan 50 xabar. ids bo'sh,
+// massiv emas yoki 50 dan ko'p bo'lsa null (route 400 qaytaradi).
+const CHAT_DELETE_MAX = 50;
+function chatDeleteIds(body) {
+  const raw = body && body.ids;
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > CHAT_DELETE_MAX) return null;
+  const ids = [...new Set(raw
+    .map(v => (typeof v === 'string' || typeof v === 'number') ? String(v).trim() : '')
+    .filter(Boolean))];
+  return ids.length ? ids : null;
+}
+// Faqat ota-ona o'zi qatnashgan (from/to parent va id = joriy ota-ona)
+// va o'z markazining xabari o'chadi — begona suhbat xabari id si
+// berilsa ham tegilmaydi.
+function chatMessageDeletable(msg, parentId, centerId) {
+  if (!msg || !msg.from || !msg.to) return false;
+  if (msg.centerId && String(msg.centerId) !== String(centerId)) return false;
+  const me = chatKey('parent', parentId);
+  return chatKey(msg.from.role, msg.from.id) === me ||
+    chatKey(msg.to.role, msg.to.id) === me;
+}
+// R2 kaliti faqat o'z bucketimizdagi chat/<markaz>/ ostidagi fayl
+// uchun olinadi: xabar fayli sifatida begona URL (masalan avatar)
+// berilgan bo'lsa, u o'chirilmaydi.
+function r2ChatKeyFromUrl(url, publicUrl, centerId) {
+  const base = String(publicUrl || '').replace(/\/$/, '');
+  const u = String(url || '');
+  if (!base || !u.startsWith(base + '/')) return null;
+  let key;
+  try { key = decodeURIComponent(u.slice(base.length + 1).split(/[?#]/)[0]); }
+  catch { return null; }
+  return key.startsWith(`chat/${centerId}/`) ? key : null;
+}
+
 app.get('/api/chat/contacts', requireConfig, auth, subscriptionGuard, async (req, res) => {
   try {
     const parent = await currentParent(req, res);
@@ -891,6 +925,22 @@ async function uploadToR2(buffer, key, contentType, contentDisposition) {
   }), { abortSignal: AbortSignal.timeout(60000) });
   return `${String(process.env.R2_PUBLIC_URL).replace(/\/$/, '')}/${key}`;
 }
+// O'chirilgan xabar faylini R2 dan ham olib tashlashga harakat:
+// xato bo'lsa ham xabar o'chishi to'xtamaydi (faqat log).
+async function deleteChatFileFromR2(msg, centerId) {
+  try {
+    const key = (msg && msg.file)
+      ? r2ChatKeyFromUrl(msg.file.url, process.env.R2_PUBLIC_URL, centerId) : null;
+    const client = key ? r2Client() : null;
+    if (!client || !key) return;
+    const { DeleteObjectCommand } = require('@aws-sdk/client-s3');
+    await client.send(new DeleteObjectCommand({
+      Bucket: process.env.R2_BUCKET_NAME, Key: key
+    }), { abortSignal: AbortSignal.timeout(10000) });
+  } catch (e) {
+    console.error('Chat fayli R2 dan o‘chirilmadi:', e.message);
+  }
+}
 // Har qanday fayl yuboriladi (10 MB gacha). Brauzerda ochilsa xavfli
 // turlar (html/svg/js/exe...) taqiqlanmaydi, lekin R2 ga
 // application/octet-stream + attachment sifatida saqlanadi —
@@ -931,6 +981,39 @@ app.post('/api/chat/upload', requireConfig, auth, subscriptionGuard, chatLimiter
   });
 });
 
+// Belgilab o'chirish: xabarlar markaz telegramsettings.chat.messages
+// JSON dan butunlay olib tashlanadi (hamma panelda yo'qoladi),
+// fayli bo'lsa R2 dan ham o'chirishga harakat qilinadi.
+app.post('/api/chat/messages/delete', requireConfig, auth, subscriptionGuard, chatLimiter, async (req, res) => {
+  try {
+    const ids = chatDeleteIds(req.body);
+    if (!ids) {
+      return res.status(400).json({ success: false, message: 'O‘chiriladigan xabarlar tanlanmadi (ko‘pi bilan 50 ta).' });
+    }
+    const parent = await currentParent(req, res);
+    if (!parent) return;
+    const centerId = String(parent._adminId || '');
+    const wanted = new Set(ids);
+    const deletedMsgs = [];
+    await saveChatMessages(centerId, (list) => {
+      const kept = [];
+      for (const m of list) {
+        if (wanted.has(String(m.id)) && chatMessageDeletable(m, parent.id, centerId)) {
+          deletedMsgs.push(m);
+        } else kept.push(m);
+      }
+      if (!deletedMsgs.length) return false; // o'zgarish yo'q — yozmaymiz
+      list.splice(0, list.length, ...kept);
+      return true;
+    });
+    await Promise.all(deletedMsgs.map(m => deleteChatFileFromR2(m, centerId)));
+    const deleted = deletedMsgs.map(m => String(m.id));
+    return res.json({ success: true, deleted, count: deleted.length });
+  } catch (e) {
+    console.error('Chat delete:', e.message);
+    res.status(500).json({ success: false, message: 'Xabarlar o‘chirilmadi.' });
+  }
+});
 
 // ---- Ota-ona Android ilovasi FCM (push) ----
 // Ilova Firebase sozlamasini shu yerdan oladi (maxfiy emas).
@@ -1018,3 +1101,7 @@ module.exports.chatFileDisposition = chatFileDisposition;
 module.exports.chatIsReadBy = chatIsReadBy;
 module.exports.mergeParentFcmToken = mergeParentFcmToken;
 module.exports.parentsFcmConfig = parentsFcmConfig;
+module.exports.chatDeleteIds = chatDeleteIds;
+module.exports.chatMessageDeletable = chatMessageDeletable;
+module.exports.r2ChatKeyFromUrl = r2ChatKeyFromUrl;
+module.exports.CHAT_DELETE_MAX = CHAT_DELETE_MAX;
