@@ -90,9 +90,20 @@ test('begona Origin 500 bermaydi, buzilgan JSON JSON xato qaytaradi', async () =
   const srv = app.listen(0);
   try {
     const base = `http://127.0.0.1:${srv.address().port}`;
+    // /health ataylab ochiq (Admin Main diagnostikasi, maxfiy narsa yo'q):
+    // versiya va ishga tushish vaqti chiqadi, boshqa domendan ham o'qiladi
     const r1 = await fetch(base + '/health', { headers: { Origin: 'https://evil.example' } });
     assert.equal(r1.status, 200);
-    assert.equal(r1.headers.get('access-control-allow-origin'), null);
+    assert.equal(r1.headers.get('access-control-allow-origin'), '*');
+    const h = await r1.json();
+    assert.equal(h.status, 'ok');
+    assert.ok(typeof h.version === 'string' && h.version.startsWith('v-'));
+    assert.ok(typeof h.startedAt === 'string' && h.startedAt.length > 0);
+    // API esa begona Origin ga yopiq qoladi
+    const r3 = await fetch(base + '/api/parent/login', { method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' }, body: '{}' });
+    assert.notEqual(r3.status, 200); // test muhitida sozlanmagan: 403 yoki 503
+    assert.equal(r3.headers.get('access-control-allow-origin'), null);
     const r2 = await fetch(base + '/api/parent/login', { method: 'POST',
       headers: { 'Content-Type': 'application/json' }, body: '{buzilgan' });
     assert.equal(r2.status, 400);

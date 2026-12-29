@@ -8,6 +8,7 @@ const crypto = require('crypto');
 const multer = require('multer');
 const rateLimit = require('express-rate-limit');
 const { createClient } = require('@supabase/supabase-js');
+const { getBuildInfo } = require('./utils/buildInfo');
 
 const app = express();
 const PORT = process.env.PORT || 5002;
@@ -19,6 +20,14 @@ const supabase = (process.env.SUPABASE_URL && process.env.SUPABASE_SECRET_KEY)
 app.set('trust proxy', 1);
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 const ALLOWED_ORIGIN = 'https://cludecrmparents.pages.dev';
+// /health CORS cheklovidan oldin: Admin Main diagnostikasi boshqa
+// domendan o'qiydi. Maxfiy narsa yo'q — faqat holat/versiya/vaqt.
+app.get('/health', (req, res) => {
+  res.set('Access-Control-Allow-Origin', '*');
+  res.set('Cache-Control', 'no-store');
+  const build = getBuildInfo();
+  res.json({ success: true, status: 'ok', version: build.version, startedAt: build.startedAt, uptime: process.uptime(), configured: configured(), r2: r2Configured(), time: new Date().toISOString() });
+});
 app.use(cors({
   origin(origin, cb) {
     if (!origin || origin === ALLOWED_ORIGIN) return cb(null, true);
@@ -438,7 +447,7 @@ async function staffDashboard(staff) {
 }
 
 app.get('/', (req, res) => res.json({ success: true, service: 'CludeParentsBackend', configured: configured() }));
-app.get('/health', (req, res) => res.json({ success: true, configured: configured(), r2: r2Configured(), time: new Date().toISOString() }));
+// (eski /health yuqorida, CORS dan oldin)
 
 const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 20, standardHeaders: true, legacyHeaders: false, skipSuccessfulRequests: true,
   message: { success: false, message: 'Juda ko‘p urinish. 15 daqiqadan keyin qayta urining.' } });
