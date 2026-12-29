@@ -579,7 +579,9 @@ app.get('/api/parent/dashboard', requireConfig, auth, subscriptionGuard, async (
 // ro'yxati (CRM/teacher/student panellari ham shu joyni o'qiydi),
 // so'nggi 1000 xabar. Xabar: {id, centerId, from:{role,id,name},
 // to:{role,id,name}, text, file:{url,name,type,size}|null, createdAt,
-// readBy:['role:id','id']}. Ota-ona role='parent', id = parents JSON
+// readBy:['role:id','id'], deletedFor:['role:id']} (faqat o'zi uchun
+// o'chirilganlar — shu kalit egasiga xabar ko'rinmaydi). Ota-ona
+// role='parent', id = parents JSON
 // ichidagi id. Kontaktlar: admin, o'qituvchilar, o'quvchilar va boshqa
 // ota-onalar — faqat o'z markazi.
 const CHAT_ROLES = ['admin', 'teacher', 'student', 'parent'];
@@ -605,6 +607,20 @@ function chatMarkRead(msg, role, id) {
     if (!msg.readBy.map(String).includes(key)) { msg.readBy.push(key); changed = true; }
   }
   return changed;
+}
+// Faqat o'zi uchun o'chirish: deletedFor ichida 'role:id' kaliti
+// bo'lsa, xabar shu ishtirokchiga ko'rinmaydi (ro'yxat, unread,
+// oxirgi xabar preview — hammasi filtrlaydi), suhbatdoshda qoladi.
+function chatDeletedFor(msg, role, id) {
+  const df = Array.isArray(msg && msg.deletedFor) ? msg.deletedFor.map(String) : [];
+  return df.includes(chatKey(role, id));
+}
+function chatMarkDeletedFor(msg, role, id) {
+  if (!Array.isArray(msg.deletedFor)) msg.deletedFor = [];
+  const key = chatKey(role, id);
+  if (msg.deletedFor.map(String).includes(key)) return false;
+  msg.deletedFor.push(key);
+  return true;
 }
 // Yozuvlar shu jarayon ichida navbat bilan + har safar yangi o'qib
 // merge: parallel yozilgan boshqa kalitlar (imtihon, ota-onalar...)
@@ -688,6 +704,7 @@ function chatContactStats(contacts, messages, me) {
   const byKey = new Map(contacts.map(c => [chatKey(c.role, c.id),
     { ...c, unread: 0, lastText: '', lastMessage: null, lastAt: null }]));
   for (const m of messages) {
+    if (chatDeletedFor(m, me.role, me.id)) continue; // o'zi uchun o'chirilgan
     const fromKey = chatKey(m.from.role, m.from.id);
     const toKey = chatKey(m.to.role, m.to.id);
     let otherKey = null;
@@ -769,6 +786,33 @@ function chatMessageDeletable(msg, parentId, centerId) {
   return chatKey(msg.from.role, msg.from.id) === me ||
     chatKey(msg.to.role, msg.to.id) === me;
 }
+// O'chirishni ro'yxatga qo'llaydi (joyida o'zgartiradi):
+// forBoth=true — xabar butunlay ketadi (removed ga tushadi, fayli
+// R2 dan ham o'chadi); forBoth=false — faqat ota-onaning o'zi
+// uchun: deletedFor ga 'parent:<id>' qo'shiladi, xabar va fayl
+// suhbatdosh uchun joyida qoladi. Qaytaradi: {deleted:[id...],
+// removed:[msg...]} — deleted ikkala holatda ham o'chgan id lar.
+function chatApplyDelete(list, ids, parentId, centerId, forBoth) {
+  const wanted = new Set((ids || []).map(String));
+  const deleted = [];
+  const removed = [];
+  const kept = [];
+  for (const m of list) {
+    if (!wanted.has(String(m.id)) || !chatMessageDeletable(m, parentId, centerId)) {
+      kept.push(m);
+      continue;
+    }
+    if (forBoth) {
+      deleted.push(String(m.id));
+      removed.push(m);
+    } else {
+      if (chatMarkDeletedFor(m, 'parent', parentId)) deleted.push(String(m.id));
+      kept.push(m);
+    }
+  }
+  list.splice(0, list.length, ...kept);
+  return { deleted, removed };
+}
 // R2 kaliti faqat o'z bucketimizdagi chat/<markaz>/ ostidagi fayl
 // uchun olinadi: xabar fayli sifatida begona URL (masalan avatar)
 // berilgan bo'lsa, u o'chirilmaydi.
@@ -813,6 +857,7 @@ app.get('/api/chat/messages', requireConfig, auth, subscriptionGuard, async (req
     const { messages } = await saveChatMessages(ctx.parent._adminId, (list) => {
       let changed = false;
       for (const m of list) {
+        if (chatDeletedFor(m, me.role, me.id)) continue;
         if (chatKey(m.to.role, m.to.id) === myKey && chatKey(m.from.role, m.from.id) === otherKey) {
           if (chatMarkRead(m, me.role, me.id)) changed = true;
         }
@@ -820,6 +865,7 @@ app.get('/api/chat/messages', requireConfig, auth, subscriptionGuard, async (req
       return changed;
     });
     const thread = messages.filter(m => {
+      if (chatDeletedFor(m, me.role, me.id)) return false;
       const a = chatKey(m.from.role, m.from.id), b = chatKey(m.to.role, m.to.id);
       return (a === myKey && b === otherKey) || (a === otherKey && b === myKey);
     }).sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
@@ -981,9 +1027,12 @@ app.post('/api/chat/upload', requireConfig, auth, subscriptionGuard, chatLimiter
   });
 });
 
-// Belgilab o'chirish: xabarlar markaz telegramsettings.chat.messages
-// JSON dan butunlay olib tashlanadi (hamma panelda yo'qoladi),
-// fayli bo'lsa R2 dan ham o'chirishga harakat qilinadi.
+// Belgilab o'chirish (Telegramdek): body.forBoth=true bo'lsa
+// xabarlar markaz telegramsettings.chat.messages JSON dan butunlay
+// olib tashlanadi (ikkala tomonda yo'qoladi), fayli bo'lsa R2 dan
+// ham o'chirishga harakat qilinadi. forBoth bo'lmasa (default)
+// faqat ota-onaning o'zi uchun o'chadi: deletedFor ga
+// 'parent:<id>' yoziladi, suhbatdoshda xabar ham, fayl ham qoladi.
 app.post('/api/chat/messages/delete', requireConfig, auth, subscriptionGuard, chatLimiter, async (req, res) => {
   try {
     const ids = chatDeleteIds(req.body);
@@ -992,23 +1041,17 @@ app.post('/api/chat/messages/delete', requireConfig, auth, subscriptionGuard, ch
     }
     const parent = await currentParent(req, res);
     if (!parent) return;
+    const forBoth = !!(req.body && req.body.forBoth === true);
     const centerId = String(parent._adminId || '');
-    const wanted = new Set(ids);
-    const deletedMsgs = [];
+    let result = { deleted: [], removed: [] };
     await saveChatMessages(centerId, (list) => {
-      const kept = [];
-      for (const m of list) {
-        if (wanted.has(String(m.id)) && chatMessageDeletable(m, parent.id, centerId)) {
-          deletedMsgs.push(m);
-        } else kept.push(m);
-      }
-      if (!deletedMsgs.length) return false; // o'zgarish yo'q — yozmaymiz
-      list.splice(0, list.length, ...kept);
+      result = chatApplyDelete(list, ids, parent.id, centerId, forBoth);
+      if (!result.deleted.length) return false; // o'zgarish yo'q — yozmaymiz
       return true;
     });
-    await Promise.all(deletedMsgs.map(m => deleteChatFileFromR2(m, centerId)));
-    const deleted = deletedMsgs.map(m => String(m.id));
-    return res.json({ success: true, deleted, count: deleted.length });
+    // R2 fayli faqat ikkala tomon uchun o'chirilganda ketadi.
+    await Promise.all(result.removed.map(m => deleteChatFileFromR2(m, centerId)));
+    return res.json({ success: true, deleted: result.deleted, count: result.deleted.length, forBoth });
   } catch (e) {
     console.error('Chat delete:', e.message);
     res.status(500).json({ success: false, message: 'Xabarlar o‘chirilmadi.' });
@@ -1103,5 +1146,7 @@ module.exports.mergeParentFcmToken = mergeParentFcmToken;
 module.exports.parentsFcmConfig = parentsFcmConfig;
 module.exports.chatDeleteIds = chatDeleteIds;
 module.exports.chatMessageDeletable = chatMessageDeletable;
+module.exports.chatDeletedFor = chatDeletedFor;
+module.exports.chatApplyDelete = chatApplyDelete;
 module.exports.r2ChatKeyFromUrl = r2ChatKeyFromUrl;
 module.exports.CHAT_DELETE_MAX = CHAT_DELETE_MAX;

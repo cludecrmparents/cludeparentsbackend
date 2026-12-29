@@ -195,3 +195,60 @@ test('chat o‘chirish route mavjud (404 emas; envsiz 503)', async () => {
     assert.equal((await r.json()).success, false);
   } finally { srv.close(); }
 });
+
+test('chat o‘chirish: faqat o‘zi uchun — deletedFor, suhbatdoshda qoladi', () => {
+  const { chatApplyDelete, chatDeletedFor, chatContactStats } = require('../server');
+  const list = [
+    { id: 'm1', centerId: 'c1', from: { role: 'parent', id: 'p1' }, to: { role: 'teacher', id: 't1' }, text: 'Salom', file: { url: 'https://x/a.jpg', name: 'a.jpg' }, createdAt: '2026-12-30T10:00:00Z', readBy: ['parent:p1'] },
+    { id: 'm2', centerId: 'c1', from: { role: 'teacher', id: 't1' }, to: { role: 'parent', id: 'p1' }, text: 'Javob', file: null, createdAt: '2026-12-30T11:00:00Z', readBy: ['teacher:t1'] },
+    { id: 'm3', centerId: 'c1', from: { role: 'parent', id: 'p2' }, to: { role: 'admin', id: 'c1' }, text: 'Begona', file: null, createdAt: '2026-12-30T12:00:00Z', readBy: [] }
+  ];
+  // forBoth=false: xabar ro'yxatda qoladi, fayl removed ga tushmaydi
+  const r1 = chatApplyDelete(list, ['m1', 'm2', 'm3'], 'p1', 'c1', false);
+  assert.deepEqual(r1.deleted, ['m1', 'm2']); // begona m3 tegilmadi
+  assert.deepEqual(r1.removed, []);
+  assert.equal(list.length, 3);
+  assert.deepEqual(list[0].deletedFor, ['parent:p1']);
+  assert.equal(chatDeletedFor(list[0], 'parent', 'p1'), true);
+  assert.equal(chatDeletedFor(list[0], 'teacher', 't1'), false); // suhbatdoshda bor
+  assert.equal(chatDeletedFor(list[2], 'parent', 'p1'), false);
+  // Qayta o'chirish dublikat yozmaydi
+  const r2 = chatApplyDelete(list, ['m1'], 'p1', 'c1', false);
+  assert.deepEqual(r2.deleted, []);
+  assert.deepEqual(list[0].deletedFor, ['parent:p1']);
+  // Statistika: o'zi uchun o'chirilgan unread/preview ga kirmaydi,
+  // suhbatdosh (teacher) tomonida esa ko'rinadi
+  const contacts = [{ role: 'teacher', id: 't1', name: 'Ustoz', avatar: null }];
+  const mine = chatContactStats(contacts, list, { role: 'parent', id: 'p1' });
+  assert.equal(mine[0].unread, 0);
+  assert.equal(mine[0].lastText, '');
+  assert.equal(mine[0].lastAt, null);
+  const theirs = chatContactStats(
+    [{ role: 'parent', id: 'p1', name: 'Ona', avatar: null }], list, { role: 'teacher', id: 't1' });
+  assert.equal(theirs[0].lastText, 'Javob');
+});
+
+test('chat o‘chirish: ikkala tomon uchun — butunlay ketadi, removed da fayli bilan', () => {
+  const { chatApplyDelete } = require('../server');
+  const list = [
+    { id: 'm1', centerId: 'c1', from: { role: 'parent', id: 'p1' }, to: { role: 'admin', id: 'c1' }, text: '', file: { url: 'https://x/a.jpg', name: 'a.jpg' }, createdAt: '2026-12-30T10:00:00Z', readBy: [], deletedFor: ['parent:p1'] },
+    { id: 'm2', centerId: 'c1', from: { role: 'admin', id: 'c1' }, to: { role: 'parent', id: 'p1' }, text: 'Qoladi', file: null, createdAt: '2026-12-30T11:00:00Z', readBy: [] }
+  ];
+  const r = chatApplyDelete(list, ['m1'], 'p1', 'c1', true);
+  assert.deepEqual(r.deleted, ['m1']);
+  assert.equal(r.removed.length, 1);
+  assert.equal(r.removed[0].file.name, 'a.jpg'); // R2 dan o'chirish shu ro'yxatdan
+  assert.deepEqual(list.map(m => m.id), ['m2']);
+});
+
+test('chat statistika: deletedFor preview ni oldingi xabarga qaytaradi', () => {
+  const { chatContactStats } = require('../server');
+  const messages = [
+    { id: 'm1', from: { role: 'admin', id: 'c1' }, to: { role: 'parent', id: 'p1' }, text: 'Birinchi', file: null, createdAt: '2026-12-30T10:00:00Z', readBy: ['parent:p1'] },
+    { id: 'm2', from: { role: 'admin', id: 'c1' }, to: { role: 'parent', id: 'p1' }, text: 'O‘chirilgan', file: null, createdAt: '2026-12-30T11:00:00Z', readBy: [], deletedFor: ['parent:p1'] }
+  ];
+  const out = chatContactStats(
+    [{ role: 'admin', id: 'c1', name: 'Admin', avatar: null }], messages, { role: 'parent', id: 'p1' });
+  assert.equal(out[0].lastText, 'Birinchi');
+  assert.equal(out[0].unread, 0); // o'chirilgani unread ga ham kirmaydi
+});
