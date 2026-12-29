@@ -879,7 +879,7 @@ async function uploadToR2(buffer, key, contentType, contentDisposition) {
     Bucket: process.env.R2_BUCKET_NAME, Key: key, Body: buffer,
     ContentType: contentType, CacheControl: 'public, max-age=31536000',
     ...(contentDisposition ? { ContentDisposition: contentDisposition } : {})
-  }), { abortSignal: AbortSignal.timeout(20000) });
+  }), { abortSignal: AbortSignal.timeout(60000) });
   return `${String(process.env.R2_PUBLIC_URL).replace(/\/$/, '')}/${key}`;
 }
 // Har qanday fayl yuboriladi (10 MB gacha). Brauzerda ochilsa xavfli
