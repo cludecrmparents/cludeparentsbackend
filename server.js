@@ -634,32 +634,105 @@ function chatVoiceMeta(src, file, allowTranscript) {
   const duration = Number(v.duration);
   if (!Number.isFinite(duration) || duration < 0.2 || duration > CHAT_VOICE_MAX_DURATION) return null;
   if (!Array.isArray(v.peaks) || v.peaks.length < 10 || v.peaks.length > 80) return null;
-  const peaks = v.peaks.map(x => {
-    const n = Math.round(Number(x));
-    return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : 0;
-  });
+  // Peaks ikki shkala bilan kelishi mumkin: ota-ona paneli 0..100,
+  // CRM eski yozuvi file.voice da 0..1. Kanonik shakl 0..100 —
+  // hammasi <=1 bo'lsa 100 ga ko'paytiriladi.
+  const rawPeaks = v.peaks.map(x => Number(x));
+  if (rawPeaks.some(n => !Number.isFinite(n))) return null;
+  const scale = rawPeaks.every(n => n <= 1) ? 100 : 1;
+  const peaks = rawPeaks.map(n => Math.min(100, Math.max(0, Math.round(n * scale))));
   const out = { duration: Math.round(duration * 10) / 10, peaks };
   if (allowTranscript && typeof v.transcript === 'string' && v.transcript.trim()) {
     out.transcript = v.transcript.trim().slice(0, 4000);
   }
   return out;
 }
+// Kanonik ovoz (umumiy protokol): message.voice={duration,peaks,
+// transcript?} VA message.file.voice — ikkalasi bir xil nusxa.
+// Eski yozuvlar faqat bittasida bo'lishi mumkin (CRM eski:
+// file.voice; ota-ona eski: message.voice) — o'qishda qaysi biri
+// bor bo'lsa o'sha olinadi va ikkala joyga ham yoziladi.
+function chatVoiceOf(m) {
+  if (!m || typeof m !== 'object') return null;
+  return chatVoiceMeta(m.voice || (m.file && m.file.voice), m.file, true);
+}
 function chatNormalizeVoice(m) {
   if (m && typeof m === 'object') {
-    const voice = chatVoiceMeta(m.voice, m.file, true);
-    if (voice) m.voice = voice; else delete m.voice;
+    const voice = chatVoiceOf(m);
+    if (voice) {
+      m.voice = voice;
+      if (m.file && typeof m.file === 'object') m.file = { ...m.file, voice };
+    } else {
+      delete m.voice;
+      if (m.file && typeof m.file === 'object' && m.file.voice) {
+        m.file = { ...m.file };
+        delete m.file.voice;
+      }
+    }
   }
   return m;
 }
 function chatVoicePreview(msg) {
-  const voice = msg && chatVoiceMeta(msg.voice, msg.file, true);
+  const voice = chatVoiceOf(msg);
   return voice ? '🎤 Ovozli xabar (' + chatVoiceDurationLabel(voice.duration) + ')' : null;
 }
-function chatMessagesOf(center) {
+// Yo'qoladigan xabarlar (umumiy protokol): taymer markaz
+// telegramsettings.chat.disappearing = {convKey: seconds},
+// convKey = [chatKey(from), chatKey(to)].sort().join('|')
+// (role:id; admin id = markaz id si, CRM bilan bir xil).
+// Ruxsat etilgan qiymatlar: 0 (o'chirilgan), 3600, 86400, 604800.
+const CHAT_DISAPPEARING_VALUES = [0, 3600, 86400, 604800];
+function chatConvKey(aRole, aId, bRole, bId) {
+  return [chatKey(aRole, aId), chatKey(bRole, bId)].sort().join('|');
+}
+function chatDisappearingSeconds(v) {
+  const n = Number(v);
+  return CHAT_DISAPPEARING_VALUES.includes(n) ? n : null;
+}
+function chatDisappearingMap(chat) {
+  const raw = chat && typeof chat === 'object' ? chat.disappearing : null;
+  const out = {};
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw)) {
+      const sec = chatDisappearingSeconds(v);
+      if (sec && typeof k === 'string' && k.includes('|')) out[k] = sec;
+    }
+  }
+  return out;
+}
+function chatIsSystem(m) {
+  return !!(m && m.type === 'system' && m.system && typeof m.system === 'object');
+}
+function chatSystemText(m) {
+  const sec = m && m.system ? chatDisappearingSeconds(m.system.seconds) : null;
+  if (!m || !m.system || m.system.kind !== 'disappearing' || sec === null) return '';
+  if (!sec) return 'Yo‘qoladigan xabarlar o‘chirildi';
+  const label = sec === 3600 ? '1 soat' : sec === 86400 ? '1 kun' : '1 hafta';
+  return 'Yo‘qoladigan xabarlar yoqildi: ' + label;
+}
+function chatIsExpired(m, nowMs) {
+  const t = m && m.expiresAt ? Date.parse(m.expiresAt) : NaN;
+  return Number.isFinite(t) && t <= (nowMs || Date.now());
+}
+// Muddati o'tgan xabarlarni ro'yxatdan olib tashlaydi (joyida).
+// Qaytaradi: olib tashlanganlar soni.
+function chatPurgeExpired(list, nowMs) {
+  let removed = 0;
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (chatIsExpired(list[i], nowMs)) { list.splice(i, 1); removed++; }
+  }
+  return removed;
+}
+function chatRawMessagesOf(center) {
   const chat = settingsOf(center).chat;
   const list = chat && Array.isArray(chat.messages) ? chat.messages : [];
   return list.filter(m => m && typeof m === 'object' && m.id && m.from && m.to)
     .slice(-1000).map(m => chatNormalizeVoice(chatNormalizeAlbum(m)));
+}
+// O'qishda muddati o'tganlar ko'rinmaydi; yozuv yo'lida
+// (saveChatMessages) ular JSON dan ham butunlay tozalanadi.
+function chatMessagesOf(center, nowMs) {
+  return chatRawMessagesOf(center).filter(m => !chatIsExpired(m, nowMs));
 }
 function chatIsReadBy(msg, role, id) {
   const rb = Array.isArray(msg.readBy) ? msg.readBy.map(String) : [];
@@ -702,16 +775,23 @@ async function saveChatMessages(centerId, mutate) {
     const fresh = await one('admincustomers', centerId);
     if (!fresh) throw new Error('Markaz topilmadi.');
     const settings = settingsOf(fresh);
-    const messages = chatMessagesOf(fresh);
-    const result = mutate(messages);
-    if (result === false) return { messages, changed: false };
+    const oldChat = (settings.chat && typeof settings.chat === 'object' && !Array.isArray(settings.chat))
+      ? settings.chat : {};
+    const messages = chatRawMessagesOf(fresh);
+    // O'qish/yozish har safar muddati o'tganlarni tozalaydi.
+    const purged = chatPurgeExpired(messages);
+    const state = { disappearing: chatDisappearingMap(oldChat) };
+    const result = mutate(messages, state);
+    if (result === false && !purged) {
+      return { messages, changed: false, disappearing: state.disappearing };
+    }
     const next = messages.slice(-1000);
-    const chat = { ...(settings.chat && typeof settings.chat === 'object' ? settings.chat : {}), messages: next };
+    const chat = { ...oldChat, messages: next, disappearing: chatDisappearingMap(state) };
     const { error } = await supabase.from('admincustomers')
       .update({ telegramsettings: { ...settings, chat }, updatedat: new Date().toISOString() })
       .eq('id', String(centerId));
     if (error) throw new Error(error.message);
-    return { messages: next, changed: true };
+    return { messages: next, changed: true, disappearing: chat.disappearing };
   });
 }
 async function chatRows(table, adminId) {
@@ -792,10 +872,12 @@ function chatAlbumPreview(messages, msg) {
   const info = chatAlbumPreviewInfo(messages, msg);
   return info ? info.text : null;
 }
-function chatContactStats(contacts, messages, me) {
+function chatContactStats(contacts, messages, me, disappearing) {
   const myKey = chatKey(me.role, me.id);
+  const timers = chatDisappearingMap({ disappearing });
   const byKey = new Map(contacts.map(c => [chatKey(c.role, c.id),
-    { ...c, unread: 0, lastText: '', lastMessage: null, lastAt: null }]));
+    { ...c, unread: 0, lastText: '', lastMessage: null, lastAt: null,
+      disappearing: timers[chatConvKey(me.role, me.id, c.role, c.id)] || 0 }]));
   for (const m of messages) {
     if (chatDeletedFor(m, me.role, me.id)) continue; // o'zi uchun o'chirilgan
     const fromKey = chatKey(m.from.role, m.from.id);
@@ -805,7 +887,8 @@ function chatContactStats(contacts, messages, me) {
     else if (toKey === myKey) otherKey = fromKey;
     if (!otherKey || !byKey.has(otherKey)) continue;
     const c = byKey.get(otherKey);
-    if (toKey === myKey && !chatIsReadBy(m, me.role, me.id)) c.unread += 1;
+    // Tizim xabari (yo'qoladigan taymer) unread ga kirmaydi.
+    if (!chatIsSystem(m) && toKey === myKey && !chatIsReadBy(m, me.role, me.id)) c.unread += 1;
     if (!c.lastAt || String(m.createdAt || '') >= String(c.lastAt)) {
       const meta = chatAlbumMeta(m);
       // Albomning oxirgi elementi preview bo'ladi: caption (birinchi
@@ -815,11 +898,15 @@ function chatContactStats(contacts, messages, me) {
       const albumText = albumInfo ? albumInfo.text : null;
       c.lastAt = m.createdAt || null;
       const voiceText = chatVoicePreview(m);
-      c.lastText = albumText || voiceText || m.text || (m.file ? (m.file.name || 'Fayl') : '');
+      const norm = chatNormalizeVoice({ ...m, file: m.file ? { ...m.file } : null });
+      c.lastText = chatIsSystem(m) ? chatSystemText(m)
+        : albumText || voiceText || m.text || (m.file ? (m.file.name || 'Fayl') : '');
       c.lastMessage = {
         text: albumInfo ? albumInfo.caption : (m.text || ''),
-        file: m.file || null, createdAt: m.createdAt || null,
-        voice: chatVoiceMeta(m.voice, m.file, true),
+        file: norm.file || null, createdAt: m.createdAt || null,
+        voice: norm.voice || null,
+        type: m.type || null, system: m.system || null,
+        editedAt: m.editedAt || null, expiresAt: m.expiresAt || null,
         fromMe: fromKey === myKey, ...meta
       };
     }
@@ -830,7 +917,8 @@ function chatContactStats(contacts, messages, me) {
     roleOrder[a.role] - roleOrder[b.role] ||
     a.name.localeCompare(b.name));
 }
-const CHAT_MAX_FILE_SIZE = 10 * 1024 * 1024;
+const CHAT_MAX_FILE_SIZE = 50 * 1024 * 1024;
+const CHAT_FILE_TOO_BIG = 'Fayl hajmi 50 MB dan oshmasligi kerak!';
 function chatValidateFile(file) {
   if (!file) return null;
   if (typeof file !== 'object') return undefined;
@@ -838,12 +926,16 @@ function chatValidateFile(file) {
   if (!/^https:\/\//i.test(url) || url.length > 1000) return undefined;
   const size = Number(file.size) || 0;
   if (size < 0 || size > CHAT_MAX_FILE_SIZE) return undefined;
-  return {
+  const out = {
     url,
     name: String(file.name || 'fayl').slice(0, 200),
     type: String(file.type || 'application/octet-stream').slice(0, 100),
     size
   };
+  // file.voice (CRM eski shakli) saqlanadi — send uni kanonik
+  // message.voice bilan birga normallashtiradi.
+  if (file.voice && typeof file.voice === 'object') out.voice = file.voice;
+  return out;
 }
 async function chatTarget(req, res, role, id) {
   const parent = await currentParent(req, res);
@@ -882,7 +974,7 @@ function chatDeleteIds(body) {
 // va o'z markazining xabari o'chadi — begona suhbat xabari id si
 // berilsa ham tegilmaydi.
 function chatMessageDeletable(msg, parentId, centerId) {
-  if (!msg || !msg.from || !msg.to) return false;
+  if (!msg || !msg.from || !msg.to || chatIsSystem(msg)) return false;
   if (msg.centerId && String(msg.centerId) !== String(centerId)) return false;
   const me = chatKey('parent', parentId);
   return chatKey(msg.from.role, msg.from.id) === me ||
@@ -914,6 +1006,24 @@ function chatApplyDelete(list, ids, parentId, centerId, forBoth) {
   }
   list.splice(0, list.length, ...kept);
   return { deleted, removed };
+}
+// Tahrirlash: faqat o'z xabari (from parent:<id>), tizim xabari
+// emas. Matn/caption o'zgaradi, editedAt yoziladi. Faylsiz xabar
+// bo'sh matn bilan qolmaydi; caption bo'shatilishi mumkin.
+// Qaytaradi: {message} yoki {error:'not_found'|'empty'} — begona
+// xabar ham not_found (mavjudligi oshkor bo'lmaydi).
+function chatApplyEdit(list, messageId, parentId, centerId, rawText, nowIso) {
+  const msg = (list || []).find(m => String(m.id) === String(messageId || ''));
+  if (!msg || chatIsSystem(msg) || !msg.from ||
+      chatKey(msg.from.role, msg.from.id) !== chatKey('parent', parentId) ||
+      (msg.centerId && String(msg.centerId) !== String(centerId))) {
+    return { error: 'not_found' };
+  }
+  const text = String(rawText == null ? '' : rawText).trim().slice(0, 4000);
+  if (!text && !msg.file) return { error: 'empty' };
+  msg.text = text;
+  msg.editedAt = nowIso || new Date().toISOString();
+  return { message: chatNormalizeVoice(msg) };
 }
 // ===== Chat fayl dedup (Telegramdek) =====
 // Kalit: chat/<sha256>.<ext> — markaz/foydalanuvchi kalitda yo'q,
@@ -972,7 +1082,10 @@ app.get('/api/chat/contacts', requireConfig, auth, subscriptionGuard, async (req
     const data = await chatContactsData(parent);
     if (!data) return res.status(404).json({ success: false, message: 'Markaz topilmadi.' });
     const me = chatMe(parent);
-    const contacts = chatContactStats(data.contacts, chatMessagesOf(data.center), me);
+    // O'qish muddati o'tganlarni JSON dan ham tozalaydi
+    // (o'zgarish bo'lmasa yozuv bo'lmaydi).
+    const saved = await saveChatMessages(parent._adminId, () => false);
+    const contacts = chatContactStats(data.contacts, saved.messages, me, saved.disappearing);
     return res.json({
       success: true, me, contacts,
       unreadTotal: contacts.reduce((s, c) => s + c.unread, 0)
@@ -993,9 +1106,10 @@ app.get('/api/chat/messages', requireConfig, auth, subscriptionGuard, async (req
     const myKey = chatKey(me.role, me.id);
     const otherKey = chatKey(role, id);
     // Ochilgan suhbatdagi kelgan xabarlar o'qilgan deb belgilanadi.
-    const { messages } = await saveChatMessages(ctx.parent._adminId, (list) => {
+    const { messages, disappearing } = await saveChatMessages(ctx.parent._adminId, (list) => {
       let changed = false;
       for (const m of list) {
+        if (chatIsSystem(m)) continue; // tizim xabari unread emas
         if (chatDeletedFor(m, me.role, me.id)) continue;
         if (chatKey(m.to.role, m.to.id) === myKey && chatKey(m.from.role, m.from.id) === otherKey) {
           if (chatMarkRead(m, me.role, me.id)) changed = true;
@@ -1008,7 +1122,12 @@ app.get('/api/chat/messages', requireConfig, auth, subscriptionGuard, async (req
       const a = chatKey(m.from.role, m.from.id), b = chatKey(m.to.role, m.to.id);
       return (a === myKey && b === otherKey) || (a === otherKey && b === myKey);
     }).sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
-    return res.json({ success: true, me, contact: ctx.contact, messages: thread });
+    const timer = (disappearing || {})[chatConvKey(me.role, me.id, role, id)] || 0;
+    return res.json({
+      success: true, me, messages: thread,
+      contact: { ...ctx.contact, disappearing: timer },
+      disappearing: timer, timer
+    });
   } catch (e) {
     console.error('Chat messages:', e.message);
     res.status(500).json({ success: false, message: "Ma'lumot yuklanmadi." });
@@ -1068,14 +1187,24 @@ app.post('/api/chat/messages', requireConfig, auth, subscriptionGuard, chatLimit
     const role = String((req.body && req.body.toRole) || '');
     const id = String((req.body && req.body.toId) || '');
     const text = String((req.body && req.body.text) || '').trim().slice(0, 4000);
+    if (req.body && req.body.file && Number(req.body.file.size) > CHAT_MAX_FILE_SIZE) {
+      return res.status(400).json({ success: false, message: CHAT_FILE_TOO_BIG });
+    }
     const file = chatValidateFile(req.body && req.body.file);
     if (file === undefined) return res.status(400).json({ success: false, message: 'Fayl noto‘g‘ri.' });
     if (!text && !file) return res.status(400).json({ success: false, message: 'Xabar bo‘sh.' });
-    // Ovozli xabar: voice bo'lsa audio fayl + duration/peaks shart.
+    // Ovozli xabar: voice message.voice da ham, file.voice da ham
+    // kelishi mumkin (kanonik protokol) — ikkalasi ham qabul
+    // qilinadi, saqlashda ikkala joyga ham yoziladi.
     let voice = null;
-    if (req.body && req.body.voice != null) {
-      voice = chatVoiceMeta(req.body.voice, file, false);
+    const rawVoice = (req.body && req.body.voice != null) ? req.body.voice
+      : (file && file.voice != null ? file.voice : null);
+    if (rawVoice != null) {
+      voice = chatVoiceMeta(rawVoice, file, false);
       if (!voice) return res.status(400).json({ success: false, message: 'Ovozli xabar noto‘g‘ri.' });
+      file.voice = voice;
+    } else if (file && file.voice) {
+      delete file.voice;
     }
     const ctx = await chatTarget(req, res, role, id);
     if (!ctx) return;
@@ -1095,12 +1224,99 @@ app.post('/api/chat/messages', requireConfig, auth, subscriptionGuard, chatLimit
         : chatAlbumMeta(req.body)),
       readBy: [chatKey(me.role, me.id), me.id]
     };
-    await saveChatMessages(ctx.parent._adminId, (list) => { list.push(message); });
+    // Yo'qoladigan taymer yoqilgan suhbatda xabar expiresAt oladi.
+    await saveChatMessages(ctx.parent._adminId, (list, state) => {
+      const timer = state.disappearing[chatConvKey(me.role, me.id, role, id)] || 0;
+      if (timer) {
+        message.expiresAt = new Date(Date.now() + timer * 1000).toISOString();
+      }
+      list.push(message);
+    });
     await notifyAdminChat(message);
     return res.status(201).json({ success: true, message });
   } catch (e) {
     console.error('Chat send:', e.message);
     res.status(500).json({ success: false, message: 'Xabar yuborilmadi.' });
+  }
+});
+
+// Tahrirlash (umumiy protokol): POST /api/chat/edit
+// {messageId, text} — ota-ona paneli chat prefiksi /api/chat
+// (mavjud /api/chat/messages, .../delete bilan bir xil), shuning
+// uchun /api/chat/messages/edit ham alias sifatida ishlaydi.
+// Faqat o'z xabari; javobda yangilangan xabar (editedAt bilan).
+async function chatEditHandler(req, res) {
+  try {
+    const messageId = String((req.body && (req.body.messageId || req.body.id)) || '');
+    if (!messageId) return res.status(400).json({ success: false, message: 'Xabar tanlanmadi.' });
+    const parent = await currentParent(req, res);
+    if (!parent) return;
+    const centerId = String(parent._adminId || '');
+    let result = { error: 'not_found' };
+    await saveChatMessages(centerId, (list) => {
+      result = chatApplyEdit(list, messageId, parent.id, centerId,
+        req.body && req.body.text);
+      return !result.error;
+    });
+    if (result.error === 'empty') {
+      return res.status(400).json({ success: false, message: 'Xabar bo‘sh bo‘lishi mumkin emas.' });
+    }
+    if (result.error) {
+      return res.status(404).json({ success: false, message: 'Xabar topilmadi.' });
+    }
+    return res.json({ success: true, message: result.message });
+  } catch (e) {
+    console.error('Chat edit:', e.message);
+    res.status(500).json({ success: false, message: 'Xabar tahrirlanmadi.' });
+  }
+}
+app.post('/api/chat/edit', requireConfig, auth, subscriptionGuard, chatLimiter, chatEditHandler);
+app.post('/api/chat/messages/edit', requireConfig, auth, subscriptionGuard, chatLimiter, chatEditHandler);
+
+// Yo'qoladigan xabarlar taymeri: POST /api/chat/disappearing
+// {toRole, toId, seconds} — seconds 0/3600/86400/604800.
+// Taymer telegramsettings.chat.disappearing[convKey] da saqlanadi,
+// suhbatga tizim xabari tushadi (markazda chip bo'lib chiqadi,
+// unread/select ga kirmaydi). Javobda timer qaytadi.
+app.post('/api/chat/disappearing', requireConfig, auth, subscriptionGuard, chatLimiter, async (req, res) => {
+  try {
+    const role = String((req.body && req.body.toRole) || '');
+    const id = String((req.body && req.body.toId) || '');
+    const seconds = chatDisappearingSeconds(req.body && req.body.seconds);
+    if (seconds === null) {
+      return res.status(400).json({ success: false, message: 'Taymer noto‘g‘ri.' });
+    }
+    const ctx = await chatTarget(req, res, role, id);
+    if (!ctx) return;
+    const me = chatMe(ctx.parent);
+    const convKey = chatConvKey(me.role, me.id, role, id);
+    let systemMessage = null;
+    await saveChatMessages(ctx.parent._adminId, (list, state) => {
+      const prev = state.disappearing[convKey] || 0;
+      if (prev === seconds) return false; // o'zgarish yo'q
+      if (seconds) state.disappearing[convKey] = seconds;
+      else delete state.disappearing[convKey];
+      systemMessage = {
+        id: crypto.randomUUID(),
+        centerId: String(ctx.parent._adminId || ''),
+        type: 'system',
+        system: { kind: 'disappearing', seconds, byRole: me.role, byId: me.id },
+        from: me,
+        to: { role, id: String(id), name: ctx.contact.name },
+        text: '', file: null, createdAt: new Date().toISOString(),
+        albumId: null, albumIndex: 0, albumCount: 1, asDocument: false,
+        readBy: [chatKey(me.role, me.id), me.id, chatKey(role, id), String(id)]
+      };
+      list.push(systemMessage);
+      return true;
+    });
+    return res.json({
+      success: true, disappearing: seconds, timer: seconds,
+      convKey, message: systemMessage
+    });
+  } catch (e) {
+    console.error('Chat disappearing:', e.message);
+    res.status(500).json({ success: false, message: 'Taymer saqlanmadi.' });
   }
 });
 
@@ -1227,7 +1443,9 @@ async function deleteChatFilesFromR2(removed, remaining, centerId, deps) {
   }));
   return deleted;
 }
-// Har qanday fayl yuboriladi (10 MB gacha). Brauzerda ochilsa xavfli
+// Har qanday fayl yuboriladi (50 MB gacha; 8 MB dan katta fayl
+// frontendda 2 MB bo'laklar bilan /api/chat/upload-chunk orqali
+// keladi, bu yerda yig'ilib xuddi shu shaklda R2 ga tushadi). Brauzerda ochilsa xavfli
 // turlar (html/svg/js/exe...) taqiqlanmaydi, lekin R2 ga
 // application/octet-stream + attachment sifatida saqlanadi —
 // bosilganda sahifa bo'lib ochilmaydi, yuklab olinadi.
@@ -1239,34 +1457,151 @@ function chatFileDisposition(name) {
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(safe)}`;
 }
 const uploadChatFile = multer({ storage: multer.memoryStorage(), limits: { fileSize: CHAT_MAX_FILE_SIZE } });
+// Yuklangan baytlarni dedup kalit bilan R2 ga qo'yadi va xabar
+// file shaklini qaytaradi {url,name,type,size} — oddiy upload ham,
+// chunk yig'ish ham shu yo'ldan o'tadi.
+async function storeChatUpload(buffer, origName, rawType, asDocument) {
+  const type = String(rawType || 'application/octet-stream').toLowerCase();
+  const name = String(origName || 'fayl').slice(0, 200);
+  const extMatch = name.match(/\.([a-z0-9]{1,10})$/i);
+  const ext = extMatch ? extMatch[1].toLowerCase() : 'bin';
+  const asDownload = CHAT_DOWNLOAD_EXTS.includes(ext) || CHAT_DOWNLOAD_TYPES.includes(type);
+  // Hujjat sifatida yuborilgan rasm/video ham attachment bo'lib
+  // saqlanadi: bosilsa ochilmay, yuklab olinadi (type saqlanadi).
+  const isMedia = !asDownload && !asDocument &&
+    (type.startsWith('image/') || type.startsWith('video/') || type.startsWith('audio/'));
+  const storedType = asDownload ? 'application/octet-stream' : type;
+  // Dedup: kalit chat/<sha256>.<ext>, bir xil fayl qayta yuklansa
+  // PUT bo'lmaydi, URL bir xil qaytadi.
+  const url = await uploadChatToR2(buffer, ext, storedType,
+    isMedia ? null : chatFileDisposition(name));
+  return { url, name, type: storedType, size: buffer.length };
+}
 app.post('/api/chat/upload', requireConfig, auth, subscriptionGuard, chatLimiter, (req, res) => {
   uploadChatFile.single('file')(req, res, async (err) => {
     try {
-      if (err) return res.status(400).json({ success: false, message: 'Fayl hajmi 10 MB dan oshmasligi kerak!' });
+      if (err) {
+        return res.status(400).json({ success: false, message: err.code === 'LIMIT_FILE_SIZE'
+          ? CHAT_FILE_TOO_BIG : 'Fayl yuklanmadi.' });
+      }
       const parent = await currentParent(req, res);
       if (!parent) return;
       if (!r2Configured()) return res.status(503).json({ success: false, message: 'R2 ulanmagan!' });
       if (!req.file || !req.file.buffer.length) return res.status(400).json({ success: false, message: 'Fayl tanlanmadi!' });
-      const type = String(req.file.mimetype || 'application/octet-stream').toLowerCase();
-      const origName = String(req.file.originalname || 'fayl').slice(0, 200);
-      const extMatch = origName.match(/\.([a-z0-9]{1,10})$/i);
-      const ext = extMatch ? extMatch[1].toLowerCase() : 'bin';
-      const asDownload = CHAT_DOWNLOAD_EXTS.includes(ext) || CHAT_DOWNLOAD_TYPES.includes(type);
-      // Hujjat sifatida yuborilgan rasm/video ham attachment bo'lib
-      // saqlanadi: bosilsa ochilmay, yuklab olinadi (type saqlanadi).
       const asDocument = req.body && (req.body.asDocument === '1' || req.body.asDocument === 'true');
-      const isMedia = !asDownload && !asDocument && (type.startsWith('image/') || type.startsWith('video/') || type.startsWith('audio/'));
-      const storedType = asDownload ? 'application/octet-stream' : type;
-      // Dedup: kalit chat/<sha256>.<ext>, bir xil fayl qayta
-      // yuklansa PUT bo'lmaydi, URL bir xil qaytadi (javob shakli
-      // o'zgarmaydi). Rasm/video joyida ochiladi, qolgan fayl
-      // bosilganda yuklab olinadi.
-      const url = await uploadChatToR2(req.file.buffer, ext, storedType,
-        isMedia ? null : chatFileDisposition(origName));
-      const file = { url, name: origName, type: storedType, size: req.file.buffer.length };
+      const file = await storeChatUpload(req.file.buffer,
+        req.file.originalname, req.file.mimetype, asDocument);
       return res.json({ success: true, ...file, file });
     } catch (e) {
       console.error('Chat upload:', e.message);
+      res.status(500).json({ success: false, message: 'Fayl yuklanmadi.' });
+    }
+  });
+});
+
+// Bo'laklab yuklash (umumiy protokol): POST /api/chat/upload-chunk
+// multipart: chunk (fayl bo'lagi), uploadId, index, total, name,
+// type (+ ixtiyoriy asDocument). Frontend 8 MB dan katta faylni
+// 2 MB bo'laklar bilan yuboradi; hammasi kelganda yig'ilib dedup
+// kalit (chat/<sha256>.<ext>) bilan R2 ga tushadi va oddiy upload
+// bilan bir xil {url,name,type,size} qaytadi. Oraliq javob:
+// {complete:false, received, total}. Bo'laklar xotirada turadi,
+// 30 daqiqada eskirsa tozalanadi; jami 50 MB dan oshsa rad etiladi.
+const CHAT_CHUNK_MAX = 8 * 1024 * 1024;
+const CHAT_CHUNK_TTL_MS = 30 * 60 * 1000;
+const chatChunkSessions = new Map(); // parentId:uploadId -> session
+function chatChunkSweep(nowMs) {
+  for (const [key, sess] of chatChunkSessions) {
+    if (nowMs - sess.updatedAt > CHAT_CHUNK_TTL_MS) chatChunkSessions.delete(key);
+  }
+}
+// Bo'lakni sessiyaga qo'shadi (sof mantiq, test qilinadi).
+// Qaytaradi: {error} yoki {complete, received, total, buffer?}
+function chatChunkAdd(sessions, key, meta, index, buffer, nowMs) {
+  const now = nowMs || Date.now();
+  let sess = sessions.get(key);
+  if (!sess) {
+    if (sessions.size >= 40) return { error: 'busy' };
+    sess = {
+      total: meta.total, name: meta.name, type: meta.type,
+      asDocument: meta.asDocument === true,
+      chunks: new Map(), bytes: 0, updatedAt: now
+    };
+    sessions.set(key, sess);
+  }
+  if (sess.total !== meta.total) return { error: 'mismatch' };
+  const prev = sess.chunks.get(index);
+  const nextBytes = sess.bytes - (prev ? prev.length : 0) + buffer.length;
+  if (nextBytes > CHAT_MAX_FILE_SIZE) {
+    sessions.delete(key);
+    return { error: 'too_big' };
+  }
+  sess.chunks.set(index, buffer);
+  sess.bytes = nextBytes;
+  sess.updatedAt = now;
+  if (sess.chunks.size < sess.total) {
+    return { complete: false, received: sess.chunks.size, total: sess.total };
+  }
+  const parts = [];
+  for (let i = 0; i < sess.total; i++) {
+    const part = sess.chunks.get(i);
+    if (!part) return { complete: false, received: sess.chunks.size, total: sess.total };
+    parts.push(part);
+  }
+  sessions.delete(key);
+  return {
+    complete: true, received: sess.total, total: sess.total,
+    buffer: Buffer.concat(parts), name: sess.name, type: sess.type,
+    asDocument: sess.asDocument
+  };
+}
+const chatChunkLimiter = rateLimit({ windowMs: 60 * 1000, max: 600, standardHeaders: true, legacyHeaders: false,
+  message: { success: false, message: 'Juda tez yuboryapsiz. Biroz kuting.' } });
+const uploadChatChunk = multer({ storage: multer.memoryStorage(), limits: { fileSize: CHAT_CHUNK_MAX } });
+app.post('/api/chat/upload-chunk', requireConfig, auth, subscriptionGuard, chatChunkLimiter, (req, res) => {
+  uploadChatChunk.single('chunk')(req, res, async (err) => {
+    try {
+      if (err) {
+        return res.status(400).json({ success: false, message: err.code === 'LIMIT_FILE_SIZE'
+          ? CHAT_FILE_TOO_BIG : 'Fayl yuklanmadi.' });
+      }
+      const parent = await currentParent(req, res);
+      if (!parent) return;
+      if (!r2Configured()) return res.status(503).json({ success: false, message: 'R2 ulanmagan!' });
+      const body = req.body || {};
+      const uploadId = String(body.uploadId || '');
+      const index = Number(body.index);
+      const total = Number(body.total);
+      const name = String(body.name || 'fayl').slice(0, 200);
+      const type = String(body.type || 'application/octet-stream').slice(0, 100);
+      if (!/^[A-Za-z0-9._:-]{8,80}$/.test(uploadId) ||
+          !Number.isInteger(total) || total < 1 || total > 128 ||
+          !Number.isInteger(index) || index < 0 || index >= total ||
+          !req.file || !req.file.buffer.length) {
+        return res.status(400).json({ success: false, message: 'Fayl bo‘lagi noto‘g‘ri.' });
+      }
+      chatChunkSweep(Date.now());
+      const key = String(parent.id) + ':' + uploadId;
+      const result = chatChunkAdd(chatChunkSessions, key, {
+        total, name, type,
+        asDocument: body.asDocument === '1' || body.asDocument === 'true'
+      }, index, req.file.buffer);
+      if (result.error === 'too_big') {
+        return res.status(400).json({ success: false, message: CHAT_FILE_TOO_BIG });
+      }
+      if (result.error) {
+        return res.status(400).json({ success: false, message: 'Fayl yuklanmadi. Qayta urinib ko‘ring.' });
+      }
+      if (!result.complete) {
+        return res.json({ success: true, complete: false, received: result.received, total: result.total });
+      }
+      if (result.buffer.length > CHAT_MAX_FILE_SIZE) {
+        return res.status(400).json({ success: false, message: CHAT_FILE_TOO_BIG });
+      }
+      const file = await storeChatUpload(result.buffer, result.name, result.type, result.asDocument);
+      return res.json({ success: true, complete: true, ...file, file });
+    } catch (e) {
+      console.error('Chat upload-chunk:', e.message);
       res.status(500).json({ success: false, message: 'Fayl yuklanmadi.' });
     }
   });
@@ -1425,6 +1760,7 @@ app.post('/api/chat/messages/transcribe', requireConfig, auth, subscriptionGuard
       const target = list.find(m => String(m.id) === id);
       if (!target || !target.voice) return false;
       target.voice = { ...target.voice, transcript: text.slice(0, 4000) };
+      if (target.file) target.file = { ...target.file, voice: target.voice };
       return true;
     }).catch(e => console.error('Transkript saqlanmadi:', e.message));
     return res.json({ success: true, text });
@@ -1573,3 +1909,16 @@ module.exports.chatVoiceMeta = chatVoiceMeta;
 module.exports.chatVoicePreview = chatVoicePreview;
 module.exports.chatVoiceDurationLabel = chatVoiceDurationLabel;
 module.exports.poolDecryptKey = poolDecryptKey;
+module.exports.chatVoiceOf = chatVoiceOf;
+module.exports.chatNormalizeVoice = chatNormalizeVoice;
+module.exports.chatConvKey = chatConvKey;
+module.exports.chatDisappearingSeconds = chatDisappearingSeconds;
+module.exports.chatDisappearingMap = chatDisappearingMap;
+module.exports.CHAT_DISAPPEARING_VALUES = CHAT_DISAPPEARING_VALUES;
+module.exports.chatIsSystem = chatIsSystem;
+module.exports.chatSystemText = chatSystemText;
+module.exports.chatIsExpired = chatIsExpired;
+module.exports.chatPurgeExpired = chatPurgeExpired;
+module.exports.chatApplyEdit = chatApplyEdit;
+module.exports.chatChunkAdd = chatChunkAdd;
+module.exports.CHAT_FILE_TOO_BIG = CHAT_FILE_TOO_BIG;
