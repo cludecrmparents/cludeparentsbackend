@@ -9,6 +9,7 @@ const multer = require('multer');
 const rateLimit = require('express-rate-limit');
 const { createClient } = require('@supabase/supabase-js');
 const { getBuildInfo } = require('./utils/buildInfo');
+const journalSvc = require('./utils/journal');
 
 const app = express();
 const PORT = process.env.PORT || 5002;
@@ -254,6 +255,28 @@ function studentCoinHistory(center, studentId) {
     .slice(0, 200);
 }
 
+
+// Jurnal (uy vazifasi + baholar): faqat shu farzandniki chiqadi —
+// uy vazifasi o'z guruhlaridan, baholar o'ziga qo'yilganidan.
+// Boshqa o'quvchilar bahosi javobga umuman kirmaydi.
+function studentJournal(center, studentId, childGroups, allGroups) {
+  const sid = String(studentId);
+  const entries = journalSvc.journalOf(center);
+  const groupIds = new Set((childGroups || []).map(idOf));
+  for (const e of entries) {
+    const m = journalSvc.cleanMark((e.marks || {})[sid]);
+    if (m && m.grade !== null) groupIds.add(String(e.groupId || ''));
+  }
+  const groupById = new Map((allGroups || []).map(g => [idOf(g), g]));
+  const view = journalSvc.studentJournalView(entries, sid, groupIds, groupById, tashkentDay(new Date()));
+  // Uy vazifasi faqat hozirgi guruhlardan (eski guruh vazifasi chiqmaydi).
+  const childGroupIds = new Set((childGroups || []).map(idOf));
+  view.homework = view.homework.filter(h => childGroupIds.has(h.groupId));
+  view.pendingCount = view.homework.filter(h => !h.done).length;
+  view.overdueCount = view.homework.filter(h => h.overdue).length;
+  return view;
+}
+
 async function childDashboard(student) {
   const sid = idOf(student), adminId = adminOf(student);
   const [teacher, center, allGroups, payments, attendances, debts] = await Promise.all([
@@ -344,6 +367,7 @@ async function childDashboard(student) {
       }))
     },
     exams,
+    journal: studentJournal(center, sid, groups, allGroups),
     // Tanga balansi students.totalxp da; xarid/tarix faqat shu farzandniki.
     coinBalance: money(pick(student, 'totalxp', 'totalXp', 'coin', 'tanga')),
     marketPurchases: studentMarketPurchases(center, sid),
@@ -2605,3 +2629,6 @@ module.exports.chatKeysForTargets = chatKeysForTargets;
 module.exports.chatNotifyBody = chatNotifyBody;
 module.exports.CHAT_E2EE_PREVIEW = CHAT_E2EE_PREVIEW;
 module.exports.CHAT_E2EE_MAX_DEVICES = CHAT_E2EE_MAX_DEVICES;
+
+module.exports.studentJournal = studentJournal;
+module.exports.journalSvc = journalSvc;
