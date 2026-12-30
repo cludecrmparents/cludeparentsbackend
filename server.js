@@ -875,9 +875,45 @@ function chatApplyDelete(list, ids, parentId, centerId, forBoth) {
   list.splice(0, list.length, ...kept);
   return { deleted, removed };
 }
-// R2 kaliti faqat o'z bucketimizdagi chat/<markaz>/ ostidagi fayl
-// uchun olinadi: xabar fayli sifatida begona URL (masalan avatar)
-// berilgan bo'lsa, u o'chirilmaydi.
+// ===== Chat fayl dedup (Telegramdek) =====
+// Kalit: chat/<sha256>.<ext> — markaz/foydalanuvchi kalitda yo'q,
+// bir xil baytlar hamma panel va markazda bitta R2 obyektiga
+// tushadi. Obyekt bor bo'lsa PUT o'tkazib yuboriladi (HeadObject),
+// URL aynan bir xil qaytadi; xabar file {url,name,type,size}
+// shakli o'zgarmaydi (name/type joriy so'rovdan olinadi).
+// O'chirish siyosati: hash kalitli (dedup) obyekt xabar
+// o'chirishda HECH QACHON R2 dan o'chirilmaydi. Global refcount
+// xavfsiz emas: xabarlar har markaz qatorida alohida JSON
+// (so'nggi 1000 ta), boshqa markaz/panel ham shu faylga havola
+// qilishi mumkin; upload xabardan OLDIN bo'ladi — dedup-hit
+// qilgan, hali xabar yubormagan foydalanuvchining havolasi hech
+// qayerda yozilmagan, refcount 0 ko'rib o'chirsak uning xabari
+// o'lik URL oladi; backendlar (CRM/teacher/student/parents)
+// orasida umumiy lock ham yo'q, scan bilan delete orasida race
+// qoladi. Narxi: oxirgi havola o'chganda obyekt R2 da qoladi
+// (orphan) — kelajakda alohida GC kerak (barcha markazlarni
+// scan + grace period, masalan 30 kun). Eski noyob kalitlar
+// (chat/<markaz>/...) avvalgidek o'chadi, lekin shu markazda
+// qolgan xabarlarda havola bo'lsa o'chmaydi.
+const CHAT_DEDUP_KEY_RE = /^chat\/[a-f0-9]{64}\.[a-z0-9]{1,10}$/;
+function chatDedupExt(ext) {
+  const e = String(ext || '').toLowerCase().replace(/^\./, '');
+  return /^[a-z0-9]{1,10}$/.test(e) ? e : 'bin';
+}
+function chatFileSha256(buffer) {
+  return crypto.createHash('sha256').update(buffer).digest('hex');
+}
+function chatDedupKey(buffer, ext) {
+  return `chat/${chatFileSha256(buffer)}.${chatDedupExt(ext)}`;
+}
+function isChatDedupKey(key) {
+  return CHAT_DEDUP_KEY_RE.test(String(key || ''));
+}
+// R2 kaliti faqat o'z bucketimizdagi chat fayli uchun olinadi:
+// dedup kaliti (chat/<sha256>.<ext>, markazsiz) yoki eski noyob
+// kalit (chat/<markaz>/...). Xabar fayli sifatida begona URL
+// (masalan avatar yoki boshqa markazning eski fayli) berilgan
+// bo'lsa, kalit olinmaydi va u o'chirilmaydi.
 function r2ChatKeyFromUrl(url, publicUrl, centerId) {
   const base = String(publicUrl || '').replace(/\/$/, '');
   const u = String(url || '');
@@ -885,6 +921,7 @@ function r2ChatKeyFromUrl(url, publicUrl, centerId) {
   let key;
   try { key = decodeURIComponent(u.slice(base.length + 1).split(/[?#]/)[0]); }
   catch { return null; }
+  if (isChatDedupKey(key)) return key;
   return key.startsWith(`chat/${centerId}/`) ? key : null;
 }
 
@@ -1033,32 +1070,112 @@ function r2Client() {
   }
   return s3;
 }
-async function uploadToR2(buffer, key, contentType, contentDisposition) {
+// Obyekt R2 da bormi: HeadObject. 404 — yo'q, PUT kerak.
+// Boshqa xato ham PUT ga qaytaradi: bir xil kalit+bayt bilan PUT
+// idempotent, shunchaki dedup tejami yo'qoladi, upload buzilmaydi.
+// Hajm mos kelmasa obyekt buzilgan deb qayta yoziladi.
+async function r2ChatObjectExists(client, bucket, key, size) {
+  const { HeadObjectCommand } = require('@aws-sdk/client-s3');
+  try {
+    const head = await client.send(new HeadObjectCommand({
+      Bucket: bucket, Key: key
+    }), { abortSignal: AbortSignal.timeout(10000) });
+    return !(head && typeof head.ContentLength === 'number' &&
+      head.ContentLength !== size);
+  } catch (e) {
+    const status = e && e.$metadata && e.$metadata.httpStatusCode;
+    if (status !== 404 && e.name !== 'NotFound' && e.name !== 'NoSuchKey') {
+      console.error('Chat dedup HeadObject:', e.message);
+    }
+    return false;
+  }
+}
+// Bir jarayondagi parallel bir xil uploadlar (albomda bir rasm
+// ikki marta, tugmani ikki marta bosish) birlashtiriladi: keyingi
+// birinchisi tugashini kutadi, keyin HeadObject bilan topib PUT
+// qilmaydi. Boshqa jarayon/backend bilan race qolsa ham xavfsiz:
+// ikkala PUT ham bir xil kalitga bir xil bayt yozadi.
+// Eslatma: dedup-hit da birinchi yozuvchining ContentType/
+// ContentDisposition i qoladi (masalan avval media, keyin
+// asDocument yuklansa URL da attachment bo'lmaydi; karta
+// asDocument bayrog'i bilan hujjat bo'lib chiqaveradi).
+const chatUploadInFlight = new Map(); // dedup key -> Promise
+async function uploadChatFileDedup({ client, bucket, publicUrl, buffer, ext, contentType, contentDisposition }) {
+  const key = chatDedupKey(buffer, ext);
+  const url = `${String(publicUrl || '').replace(/\/$/, '')}/${key}`;
+  const pending = chatUploadInFlight.get(key);
+  if (pending) { try { await pending; } catch { /* o'zimiz qayta urinamiz */ } }
+  const run = (async () => {
+    if (await r2ChatObjectExists(client, bucket, key, buffer.length)) {
+      return { url, key, deduped: true };
+    }
+    const { PutObjectCommand } = require('@aws-sdk/client-s3');
+    await client.send(new PutObjectCommand({
+      Bucket: bucket, Key: key, Body: buffer,
+      ContentType: contentType, CacheControl: 'public, max-age=31536000',
+      ...(contentDisposition ? { ContentDisposition: contentDisposition } : {})
+    }), { abortSignal: AbortSignal.timeout(60000) });
+    return { url, key, deduped: false };
+  })();
+  chatUploadInFlight.set(key, run);
+  try { return await run; }
+  finally {
+    if (chatUploadInFlight.get(key) === run) chatUploadInFlight.delete(key);
+  }
+}
+async function uploadChatToR2(buffer, ext, contentType, contentDisposition) {
   const client = r2Client();
   if (!client) throw new Error('R2 ulanmagan: serverga R2_* env qo‘shish kerak.');
-  const { PutObjectCommand } = require('@aws-sdk/client-s3');
-  await client.send(new PutObjectCommand({
-    Bucket: process.env.R2_BUCKET_NAME, Key: key, Body: buffer,
-    ContentType: contentType, CacheControl: 'public, max-age=31536000',
-    ...(contentDisposition ? { ContentDisposition: contentDisposition } : {})
-  }), { abortSignal: AbortSignal.timeout(60000) });
-  return `${String(process.env.R2_PUBLIC_URL).replace(/\/$/, '')}/${key}`;
+  const { url } = await uploadChatFileDedup({
+    client, bucket: process.env.R2_BUCKET_NAME,
+    publicUrl: process.env.R2_PUBLIC_URL,
+    buffer, ext, contentType, contentDisposition
+  });
+  return url;
 }
-// O'chirilgan xabar faylini R2 dan ham olib tashlashga harakat:
-// xato bo'lsa ham xabar o'chishi to'xtamaydi (faqat log).
-async function deleteChatFileFromR2(msg, centerId) {
-  try {
-    const key = (msg && msg.file)
-      ? r2ChatKeyFromUrl(msg.file.url, process.env.R2_PUBLIC_URL, centerId) : null;
-    const client = key ? r2Client() : null;
-    if (!client || !key) return;
-    const { DeleteObjectCommand } = require('@aws-sdk/client-s3');
-    await client.send(new DeleteObjectCommand({
-      Bucket: process.env.R2_BUCKET_NAME, Key: key
-    }), { abortSignal: AbortSignal.timeout(10000) });
-  } catch (e) {
-    console.error('Chat fayli R2 dan o‘chirilmadi:', e.message);
+// Ikkala tomon uchun o'chirilgan xabarlardan R2 dan o'chirishga
+// ruxsat etilgan kalitlar: faqat eski noyob kalitlar va faqat
+// qolgan xabarlarda havolasi bo'lmasa. Dedup (hash) kalitlar
+// hech qachon kirmaydi (sabab yuqorida, dedup izohida).
+// Albomda bir fayl bir necha xabarda bo'lsa, bittasi o'chganda
+// qolganlari havolasi faylni saqlab qoladi.
+function chatDeletableR2Keys(removed, remaining, publicUrl, centerId) {
+  const stillUsed = new Set((remaining || [])
+    .map(m => m && m.file && m.file.url).filter(Boolean).map(String));
+  const keys = [];
+  for (const m of removed || []) {
+    const url = m && m.file && m.file.url;
+    if (!url || stillUsed.has(String(url))) continue;
+    const key = r2ChatKeyFromUrl(url, publicUrl, centerId);
+    if (!key || isChatDedupKey(key)) continue;
+    if (!keys.includes(key)) keys.push(key);
   }
+  return keys;
+}
+// O'chirilgan xabarlar faylini R2 dan ham olib tashlashga
+// harakat: xato bo'lsa ham xabar o'chishi to'xtamaydi (faqat
+// log). Faqat o'zi uchun o'chirishda removed bo'sh — R2 ga
+// umuman tegilmaydi, fayl suhbatdosh uchun joyida qoladi.
+async function deleteChatFilesFromR2(removed, remaining, centerId, deps) {
+  const d = deps || {};
+  const publicUrl = d.publicUrl !== undefined ? d.publicUrl : process.env.R2_PUBLIC_URL;
+  const keys = chatDeletableR2Keys(removed, remaining, publicUrl, centerId);
+  const client = d.client !== undefined ? d.client : r2Client();
+  if (!client || !keys.length) return [];
+  const bucket = d.bucket !== undefined ? d.bucket : process.env.R2_BUCKET_NAME;
+  const { DeleteObjectCommand } = require('@aws-sdk/client-s3');
+  const deleted = [];
+  await Promise.all(keys.map(async (key) => {
+    try {
+      await client.send(new DeleteObjectCommand({
+        Bucket: bucket, Key: key
+      }), { abortSignal: AbortSignal.timeout(10000) });
+      deleted.push(key);
+    } catch (e) {
+      console.error('Chat fayli R2 dan o‘chirilmadi:', e.message);
+    }
+  }));
+  return deleted;
 }
 // Har qanday fayl yuboriladi (10 MB gacha). Brauzerda ochilsa xavfli
 // turlar (html/svg/js/exe...) taqiqlanmaydi, lekin R2 ga
@@ -1090,9 +1207,11 @@ app.post('/api/chat/upload', requireConfig, auth, subscriptionGuard, chatLimiter
       const asDocument = req.body && (req.body.asDocument === '1' || req.body.asDocument === 'true');
       const isMedia = !asDownload && !asDocument && (type.startsWith('image/') || type.startsWith('video/'));
       const storedType = asDownload ? 'application/octet-stream' : type;
-      const key = `chat/${parent._adminId}/${parent.id}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
-      // Rasm/video joyida ochiladi, qolgan fayl bosilganda yuklab olinadi.
-      const url = await uploadToR2(req.file.buffer, key, storedType,
+      // Dedup: kalit chat/<sha256>.<ext>, bir xil fayl qayta
+      // yuklansa PUT bo'lmaydi, URL bir xil qaytadi (javob shakli
+      // o'zgarmaydi). Rasm/video joyida ochiladi, qolgan fayl
+      // bosilganda yuklab olinadi.
+      const url = await uploadChatToR2(req.file.buffer, ext, storedType,
         isMedia ? null : chatFileDisposition(origName));
       const file = { url, name: origName, type: storedType, size: req.file.buffer.length };
       return res.json({ success: true, ...file, file });
@@ -1105,10 +1224,12 @@ app.post('/api/chat/upload', requireConfig, auth, subscriptionGuard, chatLimiter
 
 // Belgilab o'chirish (Telegramdek): body.forBoth=true bo'lsa
 // xabarlar markaz telegramsettings.chat.messages JSON dan butunlay
-// olib tashlanadi (ikkala tomonda yo'qoladi), fayli bo'lsa R2 dan
-// ham o'chirishga harakat qilinadi. forBoth bo'lmasa (default)
-// faqat ota-onaning o'zi uchun o'chadi: deletedFor ga
-// 'parent:<id>' yoziladi, suhbatdoshda xabar ham, fayl ham qoladi.
+// olib tashlanadi (ikkala tomonda yo'qoladi); eski noyob kalitli
+// fayl R2 dan ham o'chiriladi, dedup (hash) kalitli fayl esa
+// hech qachon o'chirilmaydi (boshqa havolalar bo'lishi mumkin —
+// dedup izohiga qarang). forBoth bo'lmasa (default) faqat
+// ota-onaning o'zi uchun o'chadi: deletedFor ga 'parent:<id>'
+// yoziladi, suhbatdoshda xabar ham, fayl ham qoladi.
 app.post('/api/chat/messages/delete', requireConfig, auth, subscriptionGuard, chatLimiter, async (req, res) => {
   try {
     const ids = chatDeleteIds(req.body);
@@ -1120,13 +1241,15 @@ app.post('/api/chat/messages/delete', requireConfig, auth, subscriptionGuard, ch
     const forBoth = !!(req.body && req.body.forBoth === true);
     const centerId = String(parent._adminId || '');
     let result = { deleted: [], removed: [] };
-    await saveChatMessages(centerId, (list) => {
+    const saved = await saveChatMessages(centerId, (list) => {
       result = chatApplyDelete(list, ids, parent.id, centerId, forBoth);
       if (!result.deleted.length) return false; // o'zgarish yo'q — yozmaymiz
       return true;
     });
-    // R2 fayli faqat ikkala tomon uchun o'chirilganda ketadi.
-    await Promise.all(result.removed.map(m => deleteChatFileFromR2(m, centerId)));
+    // R2 fayli faqat ikkala tomon uchun o'chirilganda ketadi va
+    // faqat eski noyob kalit bo'lsa; qolgan xabarlarda havola
+    // bo'lsa (albom egizagi) fayl saqlanadi.
+    await deleteChatFilesFromR2(result.removed, saved.messages, centerId);
     return res.json({ success: true, deleted: result.deleted, count: result.deleted.length, forBoth });
   } catch (e) {
     console.error('Chat delete:', e.message);
@@ -1225,6 +1348,12 @@ module.exports.chatMessageDeletable = chatMessageDeletable;
 module.exports.chatDeletedFor = chatDeletedFor;
 module.exports.chatApplyDelete = chatApplyDelete;
 module.exports.r2ChatKeyFromUrl = r2ChatKeyFromUrl;
+module.exports.chatFileSha256 = chatFileSha256;
+module.exports.chatDedupKey = chatDedupKey;
+module.exports.isChatDedupKey = isChatDedupKey;
+module.exports.uploadChatFileDedup = uploadChatFileDedup;
+module.exports.chatDeletableR2Keys = chatDeletableR2Keys;
+module.exports.deleteChatFilesFromR2 = deleteChatFilesFromR2;
 module.exports.CHAT_DELETE_MAX = CHAT_DELETE_MAX;
 module.exports.chatAlbumMeta = chatAlbumMeta;
 module.exports.chatAlbumPreview = chatAlbumPreview;
