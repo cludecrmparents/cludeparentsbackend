@@ -13,8 +13,8 @@
 //   totalScore (yozma tekshirilmaguncha null), percent,
 //   grade (2..5), feedback, submittedAt, checkedAt, checkedBy}
 // Avto-tekshirish serverda: test choice==correctIndex — to'liq
-// ball; short normallashtirilgan matn correctText ga teng bo'lsa
-// to'liq ball, correctText bo'sh bo'lsa o'qituvchi tekshiradi
+// ball; short muhim so'zlar borligiga qarab to'liq/qisman
+// ball (tartib muhim emas), correctText bo'sh bo'lsa o'qituvchi tekshiradi
 // (written kabi). To'g'ri javoblar o'quvchi/ota-ona brauzeriga
 // HECH QACHON yuborilmaydi (faqat tekshirilganidan keyin
 // ko'rsatilishi mumkin — sanitize shuni boshqaradi).
@@ -79,6 +79,67 @@ function maxScoreOf(a) {
 function normalizeText(v) {
   return String(v == null ? '' : v).replace(/[‘’`´]/g, "'")
     .trim().replace(/\s+/g, ' ').toLowerCase();
+}
+// Qisqa javob baholash: muhim so'zlar borligiga qaraladi.
+// Tartib muhim emas ("ai si" = "si ai"), katta-kichik harf,
+// tinish belgilari va ortiqcha bo'shliq e'tiborsiz, apostrof
+// variantlari (o'/o‘/g') bir xil. Barcha muhim so'zlar bo'lsa
+// to'liq ball, bir qismi bo'lsa o'sha nisbatda qisman ball.
+// Ortiqcha so'zlar ballni kamaytirmaydi. Uzun so'zda kichik
+// xato (typo) kechiriladi: 4+ harfda 1, 8+ harfda 2 harf farqi;
+// qisqa so'z va sonlar faqat aniq mos kelsa hisoblanadi.
+function answerTokens(v) {
+  return String(v == null ? '' : v)
+    .replace(/[‘’`´ʻʼ]/g, "'")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}']+/gu, ' ')
+    .split(/\s+/)
+    .map(w => w.replace(/^'+|'+$/g, ''))
+    .filter(Boolean);
+}
+function editDistance(a, b) {
+  const m = a.length, n = b.length;
+  if (Math.abs(m - n) > 2) return 3;
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+    for (let j = 1; j <= n; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1,
+        prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    prev = cur;
+  }
+  return prev[n];
+}
+function tokenMatches(key, given) {
+  if (key === given) return true;
+  if (key.length < 4 || /^\d+$/.test(key) || /^\d+$/.test(given)) return false;
+  return editDistance(key, given) <= (key.length >= 8 ? 2 : 1);
+}
+// To'g'ri javob variantlariga nisbatan eng yaxshi nisbat 0..1.
+function shortAnswerRatio(accepted, answer) {
+  const given = answerTokens(answer);
+  if (!given.length) return 0;
+  let best = 0;
+  for (const acc of (Array.isArray(accepted) ? accepted : [accepted])) {
+    const keys = answerTokens(acc);
+    if (!keys.length) continue;
+    const pool = given.slice();
+    const done = new Set();
+    let matched = 0;
+    // Avval aniq moslar, keyin typo bilan — aniq so'z typo
+    // hisobiga sarflanib ketmasligi uchun.
+    for (const pass of [0, 1]) {
+      keys.forEach((key, ki) => {
+        if (done.has(ki)) return;
+        const idx = pool.findIndex(g => pass === 0 ? g === key : tokenMatches(key, g));
+        if (idx >= 0) { pool.splice(idx, 1); matched += 1; done.add(ki); }
+      });
+    }
+    best = Math.max(best, matched / keys.length);
+    if (best === 1) break;
+  }
+  return best;
 }
 // Qo'lda tekshiriladigan savol: yozma, yoki to'g'ri javobi
 // yozilmagan qisqa savol.
@@ -159,10 +220,12 @@ function autoCheck(assignment, input) {
       autoScore += earned;
     } else if (type === 'short' && normalizeText(q.correctText)) {
       const text = String(raw.text == null ? '' : raw.text).slice(0, 500);
-      const correct = !!normalizeText(text) && normalizeText(text) === normalizeText(q.correctText);
-      const earned = correct ? points : 0;
+      const ratio = shortAnswerRatio([q.correctText], text);
+      const correct = ratio === 1;
+      const earned = Math.round(points * ratio * 100) / 100;
       answers[qid] = { choice: null, text };
-      perQuestion[qid] = { manual: false, correct, earned };
+      perQuestion[qid] = { manual: false, correct, earned,
+        partial: ratio > 0 && ratio < 1, ratio };
       autoScore += earned;
     } else {
       // written yoki correctText siz short — o'qituvchi tekshiradi.
@@ -186,6 +249,11 @@ function autoCheck(assignment, input) {
 // yuborilgan bo'lsa tahrir yo'q; muddatdan keyin birinchi
 // yuborish ham yo'q.
 function canSubmit(assignment, existing, todayStr) {
+  // Tekshirilgan (checked) bo'lsa tahrir yopiladi — allowEdit
+  // yoqilgan va muddat tugamagan bo'lsa ham.
+  if (existing && existing.status === 'checked') {
+    return { ok: false, status: 409, error: 'Uy vazifasi tekshirilgan, endi javoblarni tahrirlab bo‘lmaydi.' };
+  }
   if (existing && !(assignment && assignment.allowEdit === true)) {
     return { ok: false, status: 409, error: 'Bu uy vazifasi allaqachon yuborilgan, uni tahrirlash mumkin emas.' };
   }
@@ -311,6 +379,8 @@ function assignmentSummary(a, sub, group, todayStr) {
     overdue: status === 'not_submitted' && !!deadline && !!todayStr && deadline < todayStr,
     dueToday: status === 'not_submitted' && !!deadline && deadline === todayStr,
     status,
+    checked: status === 'checked',
+    locked: status === 'checked',
     canSubmit: gate.ok,
     canEdit: !!sub && gate.ok,
     submission: submissionOut(sub)
@@ -336,6 +406,7 @@ function assignmentDetail(a, sub, group, todayStr) {
       const per = recheck && !recheck.error ? recheck.perQuestion[qid] : null;
       if (per && !per.manual) {
         result = { earned: per.earned, correct: per.correct, pending: false,
+          partial: !!per.partial, ratio: per.ratio === undefined ? null : per.ratio,
           teacherPoints: null, teacherComment: '' };
       } else {
         const tp = wg && Number.isFinite(Number(wg.points))
@@ -431,6 +502,7 @@ module.exports = {
   settingsOf, homeworkOf, validDateStr, deadlineOf, questionType,
   pointsOf, optionsOf, questionsOf, maxScoreOf, normalizeText,
   needsManual, percentOf, gradeFromPercent, answersMap, autoCheck,
+  answerTokens, shortAnswerRatio,
   canSubmit, buildSubmission, submissionFor, sanitizeQuestion,
   sanitizeAssignment, submissionOut, assignmentSummary,
   assignmentDetail, homeworkListView, applyToJournal

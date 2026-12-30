@@ -281,3 +281,41 @@ test('childHomework: faqat shu farzand guruhi va natijasi (ota-ona)', () => {
   const other = childHomework(center, 'boshqa-bola', [], groups);
   assert.equal(other.assignments.length, 0);
 });
+
+test('qisqa javob: muhim so‘zlar, tartib muhim emas, qisman ball, typo', () => {
+  assert.equal(H.shortAnswerRatio(['ai si'], 'si ai'), 1);
+  assert.equal(H.shortAnswerRatio(['ai si'], 'ai'), 0.5);
+  assert.equal(H.shortAnswerRatio(['ai si'], 'si si'), 0.5);
+  assert.equal(H.shortAnswerRatio(['Toshkent'], '  TOSHKENT! '), 1);
+  assert.equal(H.shortAnswerRatio(["O'zbekiston"], 'O‘zbekiston'), 1);
+  assert.equal(H.shortAnswerRatio(['Toshkent'], 'Toshknt'), 1); // typo
+  assert.equal(H.shortAnswerRatio(['suniy intellekt'], 'intellekt, suniy texnologiya'), 1);
+  assert.equal(H.shortAnswerRatio(['Toshkent'], 'Samarqand'), 0);
+  assert.equal(H.shortAnswerRatio(['2026'], '2025'), 0); // son aniq bo'lishi kerak
+  assert.equal(H.shortAnswerRatio(['a b'], 'a c'), 0.5);
+  assert.equal(H.shortAnswerRatio(['ai si'], ''), 0);
+});
+
+test('qisqa javob qisman ball + tekshirilgach tahrir yopiladi', () => {
+  const a = assignment({ questions: [
+    { id: 'q1', type: 'short', text: 'AI?', correctText: 'ai si', points: 2 }] });
+  const half = H.autoCheck(a, { q1: { text: 'si' } });
+  assert.equal(half.autoScore, 1);
+  assert.equal(half.perQuestion.q1.correct, false);
+  assert.equal(half.perQuestion.q1.partial, true);
+  const full = H.autoCheck(a, { q1: { text: 'si ai' } });
+  assert.equal(full.autoScore, 2);
+  assert.equal(full.perQuestion.q1.correct, true);
+  // checked + allowEdit + muddat ichida ham 409
+  const gate = H.canSubmit(a, { id: 's1', status: 'checked' }, '2026-12-30');
+  assert.equal(gate.ok, false);
+  assert.equal(gate.status, 409);
+  assert.match(gate.error, /tekshirilgan/);
+  // pending (submitted) + allowEdit: tahrir mumkin
+  assert.equal(H.canSubmit(a, { id: 's1', status: 'submitted' }, '2026-12-30').ok, true);
+  const sum = H.assignmentSummary(a, { id: 's1', status: 'checked', answers: {} }, null, '2026-12-30');
+  assert.equal(sum.checked, true);
+  assert.equal(sum.locked, true);
+  assert.equal(sum.canSubmit, false);
+  assert.equal(sum.canEdit, false);
+});
