@@ -35,7 +35,7 @@ test('voice kanonik: faqat message.voice file.voice ga ham yoziladi', () => {
   const m = { ...base, text: '', file: { ...audioFile }, voice: { duration: 5, peaks: peaks100, transcript: 'salom' } };
   const out = chatNormalizeVoice(JSON.parse(JSON.stringify(m)));
   assert.deepEqual(out.file.voice, out.voice);
-  assert.equal(out.file.voice.transcript, 'salom');
+  assert.equal(out.file.voice.transcript, undefined); // eski transcript tashlanadi
   // kontakt preview ham ikkala shakldan oladi
   const stats = chatContactStats([{ role: 'admin', id: 'c1', name: 'Admin' }],
     [JSON.parse(JSON.stringify(m))], { role: 'parent', id: 'p1' });

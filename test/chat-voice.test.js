@@ -1,21 +1,21 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const crypto = require('crypto');
 const {
   chatVoiceMeta, chatVoicePreview, chatVoiceDurationLabel,
-  chatMessagesOf, chatContactStats, chatApplyDelete, poolDecryptKey
+  chatMessagesOf, chatContactStats, chatApplyDelete
 } = require('../server');
 
 const peaks = Array.from({ length: 48 }, (_, i) => (i * 7) % 101);
 const audioFile = { url: 'https://r2.example/chat/' + 'a'.repeat(64) + '.webm', name: 'ovozli-xabar.webm', type: 'audio/webm', size: 12345 };
 
-test('voice meta: duration/peaks sanitizatsiyasi, transcript mijozdan olinmaydi', () => {
-  const v = chatVoiceMeta({ duration: 4.26, peaks, transcript: 'soxta' }, audioFile, false);
+test('voice meta: duration/peaks sanitizatsiyasi, transcript tashlanadi', () => {
+  const v = chatVoiceMeta({ duration: 4.26, peaks, transcript: 'soxta' }, audioFile);
   assert.equal(v.duration, 4.3);
   assert.equal(v.peaks.length, 48);
   assert.equal(v.transcript, undefined);
-  const stored = chatVoiceMeta({ duration: 4, peaks, transcript: '  Salom  ' }, audioFile, true);
-  assert.equal(stored.transcript, 'Salom');
+  // Eski saqlangan transcript ham qaytmaydi (matnga aylantirish olib tashlandi)
+  const stored = chatVoiceMeta({ duration: 4, peaks, transcript: '  Salom  ' }, audioFile);
+  assert.equal(stored.transcript, undefined);
 });
 
 test('voice meta: noto‘g‘ri qiymatlar rad etiladi', () => {
@@ -82,20 +82,7 @@ test('voice: select-delete ikkala rejimda ham ishlaydi', () => {
   assert.equal(r2.removed[0].voice.duration, 4);
 });
 
-test('pool decrypt: Luna pool sxemasi (SUPABASE_SECRET_KEY hosilasi) roundtrip', () => {
-  const secret = 'test-supabase-secret';
-  const key = crypto.createHash('sha256').update('clude-luna-pool-v1:' + secret).digest();
-  const iv = crypto.randomBytes(16);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  const enc = cipher.update('gsk_test_key', 'utf8', 'hex') + cipher.final('hex');
-  const packed = `${iv.toString('hex')}:${cipher.getAuthTag().toString('hex')}:${enc}`;
-  assert.equal(poolDecryptKey(packed, secret), 'gsk_test_key');
-  assert.equal(poolDecryptKey(packed, 'boshqa-secret'), null);
-  assert.equal(poolDecryptKey('buzilgan', secret), null);
-  assert.equal(poolDecryptKey(packed, ''), null);
-});
-
-test('transcribe route mavjud (404 emas; envsiz 503)', async () => {
+test('transcribe route olib tashlangan (404)', async () => {
   const app = require('../server');
   const srv = app.listen(0);
   try {
@@ -103,6 +90,6 @@ test('transcribe route mavjud (404 emas; envsiz 503)', async () => {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: 'v1' })
     });
-    assert.notEqual(r.status, 404);
+    assert.equal(r.status, 404);
   } finally { srv.close(); }
 });

@@ -618,15 +618,15 @@ function chatNormalizeAlbum(m) {
   return m;
 }
 // Ovozli xabar (Telegramdek): file audio + voice {duration (soniya,
-// 0.2..300), peaks (40..60 ta 0..100 balandlik), transcript?}.
-// transcript faqat server STT yozadi — mijoz yuborgani olinmaydi
-// (allowTranscript faqat saqlangan xabarni o'qishda).
+// 0.2..300), peaks (40..60 ta 0..100 balandlik)}. Eski saqlangan
+// transcript maydoni o'qishda ham tashlab yuboriladi (2026-12-30:
+// matnga aylantirish olib tashlandi).
 const CHAT_VOICE_MAX_DURATION = 300;
 function chatVoiceDurationLabel(sec) {
   const t = Math.max(0, Math.round(Number(sec) || 0));
   return Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0');
 }
-function chatVoiceMeta(src, file, allowTranscript) {
+function chatVoiceMeta(src, file) {
   const v = (src && typeof src === 'object') ? src : null;
   if (!v) return null;
   const type = String((file && file.type) || '').toLowerCase();
@@ -641,20 +641,16 @@ function chatVoiceMeta(src, file, allowTranscript) {
   if (rawPeaks.some(n => !Number.isFinite(n))) return null;
   const scale = rawPeaks.every(n => n <= 1) ? 100 : 1;
   const peaks = rawPeaks.map(n => Math.min(100, Math.max(0, Math.round(n * scale))));
-  const out = { duration: Math.round(duration * 10) / 10, peaks };
-  if (allowTranscript && typeof v.transcript === 'string' && v.transcript.trim()) {
-    out.transcript = v.transcript.trim().slice(0, 4000);
-  }
-  return out;
+  return { duration: Math.round(duration * 10) / 10, peaks };
 }
-// Kanonik ovoz (umumiy protokol): message.voice={duration,peaks,
-// transcript?} VA message.file.voice — ikkalasi bir xil nusxa.
+// Kanonik ovoz (umumiy protokol): message.voice={duration,peaks}
+// VA message.file.voice — ikkalasi bir xil nusxa.
 // Eski yozuvlar faqat bittasida bo'lishi mumkin (CRM eski:
 // file.voice; ota-ona eski: message.voice) — o'qishda qaysi biri
 // bor bo'lsa o'sha olinadi va ikkala joyga ham yoziladi.
 function chatVoiceOf(m) {
   if (!m || typeof m !== 'object') return null;
-  return chatVoiceMeta(m.voice || (m.file && m.file.voice), m.file, true);
+  return chatVoiceMeta(m.voice || (m.file && m.file.voice), m.file);
 }
 function chatNormalizeVoice(m) {
   if (m && typeof m === 'object') {
@@ -1357,7 +1353,7 @@ app.post('/api/chat/messages', requireConfig, auth, subscriptionGuard, chatLimit
     const rawVoice = (req.body && req.body.voice != null) ? req.body.voice
       : (file && file.voice != null ? file.voice : null);
     if (rawVoice != null) {
-      voice = chatVoiceMeta(rawVoice, file, false);
+      voice = chatVoiceMeta(rawVoice, file);
       if (!voice) return res.status(400).json({ success: false, message: 'Ovozli xabar noto‘g‘ri.' });
       file.voice = voice;
     } else if (file && file.voice) {
@@ -1689,7 +1685,7 @@ app.post('/api/chat/send-file', requireConfig, auth, subscriptionGuard, chatLimi
         if (typeof rawVoice === 'string') {
           try { rawVoice = JSON.parse(rawVoice); } catch { rawVoice = null; }
         }
-        voice = chatVoiceMeta(rawVoice, { type: req.file.mimetype }, false);
+        voice = chatVoiceMeta(rawVoice, { type: req.file.mimetype });
         if (!voice) return res.status(400).json({ success: false, message: 'Ovozli xabar noto‘g‘ri.' });
       }
       const ctx = await chatTarget(req, res, role, id, parent);
@@ -1839,168 +1835,6 @@ app.post('/api/chat/upload-chunk', requireConfig, auth, subscriptionGuard, chatC
 });
 
 
-// ===== Ovozli xabarni matnga aylantirish (→A) =====
-// Kalitlar Admin Main Luna API pool'idan (admin_main qatoridagi
-// telegramsettings.lunaApiPool, AES-256-GCM, kalit
-// SUPABASE_SECRET_KEY dan hosila — CRM backend bilan bir xil
-// sxema, yangi env kerak emas). Tartib: Groq Whisper -> Gemini
-// audio -> OpenAI transkripsiya. Kalit yo'q/xato bo'lsa aniq
-// o'zbekcha xabar qaytadi, UI shu matnni ko'rsatadi. Natija
-// xabar voice.transcript ga yoziladi — qayta bosilsa keshdan.
-function poolDecryptKey(enc, secret) {
-  try {
-    const s = secret !== undefined ? secret : (process.env.SUPABASE_SECRET_KEY || '');
-    if (!s || !enc) return null;
-    const parts = String(enc).split(':');
-    if (parts.length !== 3) return null;
-    const key = crypto.createHash('sha256').update('clude-luna-pool-v1:' + s).digest();
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(parts[0], 'hex'));
-    decipher.setAuthTag(Buffer.from(parts[1], 'hex'));
-    return decipher.update(parts[2], 'hex', 'utf8') + decipher.final('utf8');
-  } catch { return null; }
-}
-async function sttProviderKeys() {
-  try {
-    const { data, error } = await supabase.from('admincustomers')
-      .select('id, telegramsettings').eq('role', 'admin_main')
-      .order('createdat', { ascending: true }).limit(1).maybeSingle();
-    if (error || !data) return [];
-    const list = settingsOf(data).lunaApiPool;
-    const entries = (Array.isArray(list) ? list : [])
-      .filter(e => e && e.id && e.enabled !== false && e.keyEnc &&
-        ['groq', 'gemini', 'openai'].includes(e.service))
-      .sort((a, b) => (Number(a.priority) || 100) - (Number(b.priority) || 100));
-    const out = [];
-    for (const e of entries) {
-      const key = poolDecryptKey(e.keyEnc);
-      if (key) out.push({ service: e.service, key, model: e.model || '' });
-    }
-    // Servis tartibi: groq -> gemini -> openai (har servisda
-    // priority tartibi saqlanadi, kalitlar navbat bilan sinanadi).
-    const order = { groq: 0, gemini: 1, openai: 2 };
-    return out.sort((a, b) => order[a.service] - order[b.service]);
-  } catch { return []; }
-}
-function sttExtOf(mime) {
-  if (/mp4|m4a/.test(mime)) return 'm4a';
-  if (/ogg/.test(mime)) return 'ogg';
-  if (/wav/.test(mime)) return 'wav';
-  if (/mpeg|mp3/.test(mime)) return 'mp3';
-  return 'webm';
-}
-async function sttWhisperCompat(url, key, model, buf, mime) {
-  const fd = new FormData();
-  fd.append('file', new Blob([buf], { type: mime || 'audio/webm' }), 'voice.' + sttExtOf(mime || ''));
-  fd.append('model', model);
-  fd.append('language', 'uz');
-  fd.append('response_format', 'json');
-  const r = await fetch(url, {
-    method: 'POST', headers: { Authorization: 'Bearer ' + key }, body: fd,
-    signal: AbortSignal.timeout(45000)
-  });
-  const j = await r.json().catch(() => null);
-  if (!r.ok) throw new Error('stt_' + r.status);
-  return String((j && j.text) || '').trim();
-}
-async function sttGemini(key, savedModel, buf, mime) {
-  const models = [];
-  if (savedModel && /flash/i.test(savedModel)) models.push(savedModel);
-  for (const m of ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-4-hydrogen']) {
-    if (!models.includes(m)) models.push(m);
-  }
-  let lastErr = null;
-  for (const model of models) {
-    try {
-      const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' +
-        encodeURIComponent(model) + ':generateContent', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-        body: JSON.stringify({
-          contents: [{ parts: [
-            { inline_data: { mime_type: mime || 'audio/webm', data: buf.toString('base64') } },
-            { text: 'Transcribe this speech exactly in Uzbek. Output only the transcript text, no quotes, no explanation. If there is no speech, output nothing.' }
-          ] }],
-          generationConfig: { temperature: 0 }
-        }),
-        signal: AbortSignal.timeout(45000)
-      });
-      const j = await r.json().catch(() => null);
-      if (!r.ok) { lastErr = new Error('gemini_stt_' + r.status); continue; }
-      const parts = (((j || {}).candidates || [])[0] || {}).content?.parts || [];
-      return parts.map(x => x.text || '').join(' ').replace(/\s+/g, ' ').trim();
-    } catch (e) { lastErr = e; }
-  }
-  throw lastErr || new Error('gemini_stt_failed');
-}
-const STT_UNAVAILABLE = 'Matnga aylantirish hozircha mavjud emas. Administrator Admin Main → Luna API panelidan kalit ulashi kerak.';
-const transcribeLimiter = rateLimit({ windowMs: 60 * 1000, max: 20, standardHeaders: true, legacyHeaders: false,
-  message: { success: false, message: 'Juda tez so‘rayapsiz. Biroz kuting.' } });
-app.post('/api/chat/messages/transcribe', requireConfig, auth, subscriptionGuard, transcribeLimiter, async (req, res) => {
-  try {
-    const id = String((req.body && req.body.id) || '');
-    if (!id) return res.status(400).json({ success: false, message: 'Xabar tanlanmadi.' });
-    const parent = await currentParent(req, res);
-    if (!parent) return;
-    const centerId = String(parent._adminId || '');
-    const center = await one('admincustomers', centerId);
-    if (!center) return res.status(404).json({ success: false, message: 'Markaz topilmadi.' });
-    const msg = chatMessagesOf(center).find(m => String(m.id) === id);
-    // Faqat o'zi qatnashgan suhbatdagi ovozli xabar.
-    if (!msg || !chatMessageDeletable(msg, parent.id, centerId) || !msg.voice || !msg.file) {
-      return res.status(404).json({ success: false, message: 'Ovozli xabar topilmadi.' });
-    }
-    if (msg.voice.transcript) {
-      return res.json({ success: true, text: msg.voice.transcript, cached: true });
-    }
-    // Audio faqat o'z R2 bucketimizdan olinadi (SSRF yo'q).
-    const publicUrl = String(process.env.R2_PUBLIC_URL || '').replace(/\/$/, '');
-    if (!publicUrl || !String(msg.file.url || '').startsWith(publicUrl + '/')) {
-      return res.status(503).json({ success: false, code: 'stt_unavailable', message: STT_UNAVAILABLE });
-    }
-    const keys = await sttProviderKeys();
-    if (!keys.length) {
-      return res.status(503).json({ success: false, code: 'stt_unavailable', message: STT_UNAVAILABLE });
-    }
-    const audioRes = await fetch(msg.file.url, { signal: AbortSignal.timeout(30000) });
-    if (!audioRes.ok) throw new Error('audio_' + audioRes.status);
-    const buf = Buffer.from(await audioRes.arrayBuffer());
-    if (!buf.length || buf.length > CHAT_MAX_FILE_SIZE) {
-      return res.status(400).json({ success: false, message: 'Audio hajmi noto‘g‘ri.' });
-    }
-    const mime = String(msg.file.type || 'audio/webm').split(';')[0].trim() || 'audio/webm';
-    let text = null, lastErr = null;
-    for (const k of keys) {
-      try {
-        text = k.service === 'groq'
-          ? await sttWhisperCompat('https://api.groq.com/openai/v1/audio/transcriptions', k.key, 'whisper-large-v3-turbo', buf, mime)
-          : k.service === 'openai'
-            ? await sttWhisperCompat('https://api.openai.com/v1/audio/transcriptions', k.key, 'gpt-4o-mini-transcribe', buf, mime)
-            : await sttGemini(k.key, k.model, buf, mime);
-        break;
-      } catch (e) { lastErr = e; }
-    }
-    if (text === null) {
-      console.error('Chat transcribe:', lastErr && lastErr.message);
-      return res.status(502).json({ success: false, code: 'stt_failed', message: 'Ovoz matnga aylanmadi. Keyinroq qayta urining.' });
-    }
-    if (!text) {
-      return res.json({ success: true, text: '', message: 'Ovozda nutq topilmadi.' });
-    }
-    // Natija xabarga yoziladi (keyingi bosish keshdan).
-    await saveChatMessages(centerId, (list) => {
-      const target = list.find(m => String(m.id) === id);
-      if (!target || !target.voice) return false;
-      target.voice = { ...target.voice, transcript: text.slice(0, 4000) };
-      if (target.file) target.file = { ...target.file, voice: target.voice };
-      return true;
-    }).catch(e => console.error('Transkript saqlanmadi:', e.message));
-    return res.json({ success: true, text });
-  } catch (e) {
-    console.error('Chat transcribe:', e.message);
-    res.status(502).json({ success: false, code: 'stt_failed', message: 'Ovoz matnga aylanmadi. Keyinroq qayta urining.' });
-  }
-});
-
 // Belgilab o'chirish (Telegramdek): body.forBoth=true bo'lsa
 // xabarlar markaz telegramsettings.chat.messages JSON dan butunlay
 // olib tashlanadi (ikkala tomonda yo'qoladi); eski noyob kalitli
@@ -2139,7 +1973,6 @@ module.exports.chatAlbumPreview = chatAlbumPreview;
 module.exports.chatVoiceMeta = chatVoiceMeta;
 module.exports.chatVoicePreview = chatVoicePreview;
 module.exports.chatVoiceDurationLabel = chatVoiceDurationLabel;
-module.exports.poolDecryptKey = poolDecryptKey;
 module.exports.chatVoiceOf = chatVoiceOf;
 module.exports.chatNormalizeVoice = chatNormalizeVoice;
 module.exports.chatConvKey = chatConvKey;
