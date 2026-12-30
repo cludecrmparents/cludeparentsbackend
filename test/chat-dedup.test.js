@@ -78,9 +78,10 @@ test('dedup kalit: chat/<sha256>.<ext>, ext sanitizatsiyasi', () => {
   assert.equal(isChatDedupKey('chat/' + 'a'.repeat(64) + '/x.jpg'), false);
 });
 
-test('dedup upload: birinchi PUT, ikkinchi bir xil fayl PUT siz, URL bir xil', async () => {
+test('dedup upload: 1 MB+ birinchi PUT, ikkinchi bir xil fayl PUT siz, URL bir xil', async () => {
   const mock = mockR2();
-  const bytes = Buffer.from('rasm-baytlari-1');
+  // HEAD tekshiruvi faqat 1 MB va undan katta faylda ishlaydi
+  const bytes = Buffer.alloc(1024 * 1024 + 16, 'a');
   const first = await up(mock, bytes, 'jpg');
   assert.equal(first.deduped, false);
   assert.equal(first.url, PUB + '/' + chatDedupKey(bytes, 'jpg'));
@@ -96,7 +97,7 @@ test('dedup upload: birinchi PUT, ikkinchi bir xil fayl PUT siz, URL bir xil', a
   assert.equal(mock.calls.head.length, 2);
 
   // Boshqa baytlar — boshqa kalit va PUT
-  const other = await up(mock, Buffer.from('rasm-baytlari-2'), 'jpg');
+  const other = await up(mock, Buffer.alloc(1024 * 1024 + 16, 'b'), 'jpg');
   assert.equal(other.deduped, false);
   assert.notEqual(other.url, first.url);
   assert.equal(mock.calls.put.length, 2);
@@ -108,19 +109,32 @@ test('dedup upload: birinchi PUT, ikkinchi bir xil fayl PUT siz, URL bir xil', a
   assert.equal(mock.calls.put.length, 3);
 });
 
+test('dedup upload: 1 MB dan kichik fayl HEAD siz to‘g‘ridan PUT (ovoz tezligi)', async () => {
+  const mock = mockR2();
+  const bytes = Buffer.from('ovozli-xabar-baytlari');
+  const first = await up(mock, bytes, 'webm', { contentType: 'audio/webm' });
+  const second = await up(mock, bytes, 'webm', { contentType: 'audio/webm' });
+  // HEAD umuman chaqirilmaydi, URL bir xil, PUT idempotent
+  assert.deepEqual(mock.calls.head, []);
+  assert.equal(second.url, first.url);
+  assert.equal(mock.calls.put.length, 2);
+  assert.equal(mock.store.get(first.key).body.length, bytes.length);
+});
+
 test('dedup upload: HeadObject xatosi PUT ga qaytaradi, hajm mos kelmasa qayta yozadi', async () => {
   // Head 500: upload buzilmaydi, PUT qilinadi
   const err = new Error('InternalError');
   err.$metadata = { httpStatusCode: 500 };
   const mock1 = mockR2({ headError: err });
-  const r1 = await up(mock1, Buffer.from('head-xato'), 'pdf',
+  const r1 = await up(mock1, Buffer.alloc(1024 * 1024 + 8, 'h'), 'pdf',
     { contentType: 'application/pdf' });
   assert.equal(r1.deduped, false);
+  assert.equal(mock1.calls.head.length, 1);
   assert.equal(mock1.calls.put.length, 1);
 
   // Obyekt bor, lekin hajmi boshqa (buzilgan) — qayta yoziladi
   const mock2 = mockR2();
-  const bytes = Buffer.from('to‘liq-fayl');
+  const bytes = Buffer.alloc(1024 * 1024 + 8, 't');
   const key = chatDedupKey(bytes, 'jpg');
   mock2.store.set(key, { body: Buffer.from('qisqa'), contentType: 'image/jpeg' });
   const r2 = await up(mock2, bytes, 'jpg');

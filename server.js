@@ -937,8 +937,8 @@ function chatValidateFile(file) {
   if (file.voice && typeof file.voice === 'object') out.voice = file.voice;
   return out;
 }
-async function chatTarget(req, res, role, id) {
-  const parent = await currentParent(req, res);
+async function chatTarget(req, res, role, id, knownParent) {
+  const parent = knownParent || await currentParent(req, res);
   if (!parent) return null;
   if (!CHAT_ROLES.includes(role) || !id) {
     res.status(400).json({ success: false, message: 'Suhbatdosh tanlanmadi.' });
@@ -1075,17 +1075,129 @@ function r2ChatKeyFromUrl(url, publicUrl, centerId) {
   return key.startsWith(`chat/${centerId}/`) ? key : null;
 }
 
+// ===== Presence (online / oxirgi marta online) — umumiy protokol =====
+// Har odamga notifications jadvalida bitta qator: id deterministik
+// UUID (sha256 "presence|<centerId>|<role>|<personId>" hex, 8-4-4-4-12),
+// recipientid=centerId, recipientrole='presence', sentby=personId,
+// sentbyrole=role, title='presence', message='<role>:<personId>',
+// type='presence', isread=true, isactive=false, expiresat=+365 kun.
+// Heartbeat har panelda (faqat chatda emas) 25 soniyada keladi;
+// oxirgi heartbeat 70 soniyadan eski bo'lmasa odam online.
+const PRESENCE_ONLINE_MS = 70 * 1000;
+function presenceId(centerId, role, personId) {
+  const hex = crypto.createHash('sha256')
+    .update(`presence|${centerId}|${role}|${personId}`).digest('hex');
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16),
+    hex.slice(16, 20), hex.slice(20, 32)].join('-');
+}
+function presenceRow(centerId, role, personId, now) {
+  const at = now || new Date();
+  const iso = at.toISOString();
+  return {
+    id: presenceId(centerId, role, personId),
+    recipientid: String(centerId),
+    recipientrole: 'presence',
+    sentby: String(personId),
+    sentbyrole: String(role),
+    title: 'presence',
+    message: `${role}:${personId}`,
+    type: 'presence',
+    isread: true,
+    isactive: false,
+    createdat: iso,
+    updatedat: iso,
+    expiresat: new Date(at.getTime() + 365 * 24 * 60 * 60 * 1000).toISOString()
+  };
+}
+// Qatorlardan "role:id" -> {online, lastSeen} xaritasi. Begona rol,
+// buzilgan sana tashlab ketiladi; bir odamga bir nechta qator bo'lsa
+// eng yangisi olinadi.
+function presenceMapFromRows(list, nowMs) {
+  const now = nowMs || Date.now();
+  const map = {};
+  for (const r of list || []) {
+    if (!r || r.type !== 'presence') continue;
+    let role = String(r.sentbyrole || '');
+    let personId = String(r.sentby || '');
+    if (!CHAT_ROLES.includes(role) || !personId) {
+      const m = String(r.message || '').match(/^(admin|teacher|student|parent):(.+)$/);
+      if (!m) continue;
+      role = m[1]; personId = m[2];
+    }
+    const t = Date.parse(r.updatedat || r.createdat || '');
+    if (!Number.isFinite(t)) continue;
+    const key = chatKey(role, personId);
+    if (map[key] && Date.parse(map[key].lastSeen) >= t) continue;
+    map[key] = {
+      online: now - t <= PRESENCE_ONLINE_MS,
+      lastSeen: new Date(t).toISOString()
+    };
+  }
+  return map;
+}
+function applyPresenceToContacts(contacts, map) {
+  return (contacts || []).map(c => {
+    const p = (map || {})[chatKey(c.role, c.id)];
+    return { ...c, online: !!(p && p.online), lastSeen: p ? p.lastSeen : null };
+  });
+}
+// Faqat o'z markazi qatorlari o'qiladi (recipientid=centerId).
+// Presence o'qilmasa kontaktlar baribir chiqadi (offline ko'rinadi).
+async function fetchPresenceMap(centerId) {
+  try {
+    const list = await rows('notifications', q => q
+      .eq('recipientid', String(centerId)).eq('type', 'presence'));
+    return presenceMapFromRows(list);
+  } catch (e) {
+    console.error('Presence o‘qilmadi:', e.message);
+    return {};
+  }
+}
+const presenceLimiter = rateLimit({ windowMs: 60 * 1000, max: 240, standardHeaders: true, legacyHeaders: false,
+  message: { success: false, message: 'Juda tez yuboryapsiz. Biroz kuting.' } });
+app.post('/api/presence/heartbeat', requireConfig, auth, subscriptionGuard, presenceLimiter, async (req, res) => {
+  try {
+    const parent = await currentParent(req, res);
+    if (!parent) return;
+    const row = presenceRow(parent._adminId, 'parent', parent.id);
+    const { error } = await supabase.from('notifications')
+      .upsert(row, { onConflict: 'id' });
+    if (error) throw new Error(error.message);
+    return res.json({ success: true, online: true, lastSeen: row.updatedat });
+  } catch (e) {
+    console.error('Presence heartbeat:', e.message);
+    res.status(500).json({ success: false, message: 'Presence saqlanmadi.' });
+  }
+});
+
+// clientId — yuborish idempotentligi: bir xil clientId bilan qayta
+// urinish (tarmoq uzilishi, retry) ikkinchi xabar yaratmaydi,
+// mavjud xabar qaytadi. Faqat shu yuboruvchining xabari topiladi.
+function chatClientId(v) {
+  const s = typeof v === 'string' ? v.trim() : '';
+  return /^[A-Za-z0-9._:-]{8,80}$/.test(s) ? s : null;
+}
+function chatFindByClientId(list, clientId, role, id) {
+  if (!clientId) return null;
+  return (list || []).find(m => m && m.clientId === clientId && m.from &&
+    chatKey(m.from.role, m.from.id) === chatKey(role, id)) || null;
+}
+
 app.get('/api/chat/contacts', requireConfig, auth, subscriptionGuard, async (req, res) => {
   try {
     const parent = await currentParent(req, res);
     if (!parent) return;
-    const data = await chatContactsData(parent);
+    const [data, saved, presence] = await Promise.all([
+      chatContactsData(parent),
+      // O'qish muddati o'tganlarni JSON dan ham tozalaydi
+      // (o'zgarish bo'lmasa yozuv bo'lmaydi).
+      saveChatMessages(parent._adminId, () => false),
+      fetchPresenceMap(parent._adminId)
+    ]);
     if (!data) return res.status(404).json({ success: false, message: 'Markaz topilmadi.' });
     const me = chatMe(parent);
-    // O'qish muddati o'tganlarni JSON dan ham tozalaydi
-    // (o'zgarish bo'lmasa yozuv bo'lmaydi).
-    const saved = await saveChatMessages(parent._adminId, () => false);
-    const contacts = chatContactStats(data.contacts, saved.messages, me, saved.disappearing);
+    const contacts = applyPresenceToContacts(
+      chatContactStats(data.contacts, saved.messages, me, saved.disappearing), presence);
     return res.json({
       success: true, me, contacts,
       unreadTotal: contacts.reduce((s, c) => s + c.unread, 0)
@@ -1182,6 +1294,46 @@ async function notifyAdminChat(message) {
 const chatLimiter = rateLimit({ windowMs: 60 * 1000, max: 120, standardHeaders: true, legacyHeaders: false,
   message: { success: false, message: 'Juda tez yuboryapsiz. Biroz kuting.' } });
 
+// Xabar yaratishning umumiy yo'li (POST /messages ham, bir so'rovli
+// POST /send-file ham shu yerdan o'tadi): clientId takror bo'lsa
+// mavjud xabar qaytadi (yangi yozuv yo'q), yo'qoladigan taymer
+// expiresAt qo'yadi. Admin bildirishnomasi kutilmaydi
+// (fire-and-forget) — push yozuvi xabar javobini sekinlashtirmaydi.
+async function createChatMessage(ctx, { role, id, text, file, voice, albumSource, clientId }) {
+  const me = chatMe(ctx.parent);
+  const message = {
+    id: crypto.randomUUID(),
+    centerId: String(ctx.parent._adminId || ''),
+    from: me,
+    to: { role, id: String(id), name: ctx.contact.name },
+    text, file, createdAt: new Date().toISOString(),
+    ...(voice ? { voice } : {}),
+    ...(clientId ? { clientId } : {}),
+    // Albom/hujjat maydonlari sanitizatsiya bilan saqlanadi va
+    // javobda ham, pollda ham aynan shu ko'rinishda qaytadi.
+    // Ovozli xabar albom bo'lmaydi.
+    ...(voice
+      ? { albumId: null, albumIndex: 0, albumCount: 1, asDocument: false }
+      : chatAlbumMeta(albumSource)),
+    readBy: [chatKey(me.role, me.id), me.id]
+  };
+  let existing = null;
+  let disappearing = 0;
+  await saveChatMessages(ctx.parent._adminId, (list, state) => {
+    disappearing = state.disappearing[chatConvKey(me.role, me.id, role, id)] || 0;
+    existing = chatFindByClientId(list, clientId, me.role, me.id);
+    if (existing) return false;
+    if (disappearing) {
+      message.expiresAt = new Date(Date.now() + disappearing * 1000).toISOString();
+    }
+    list.push(message);
+    return true;
+  });
+  if (existing) return { message: existing, duplicate: true, disappearing };
+  notifyAdminChat(message).catch(() => {});
+  return { message, duplicate: false, disappearing };
+}
+
 app.post('/api/chat/messages', requireConfig, auth, subscriptionGuard, chatLimiter, async (req, res) => {
   try {
     const role = String((req.body && req.body.toRole) || '');
@@ -1208,32 +1360,13 @@ app.post('/api/chat/messages', requireConfig, auth, subscriptionGuard, chatLimit
     }
     const ctx = await chatTarget(req, res, role, id);
     if (!ctx) return;
-    const me = chatMe(ctx.parent);
-    const message = {
-      id: crypto.randomUUID(),
-      centerId: String(ctx.parent._adminId || ''),
-      from: me,
-      to: { role, id: String(id), name: ctx.contact.name },
-      text, file, createdAt: new Date().toISOString(),
-      ...(voice ? { voice } : {}),
-      // Albom/hujjat maydonlari sanitizatsiya bilan saqlanadi va
-      // javobda ham, pollda ham aynan shu ko'rinishda qaytadi.
-      // Ovozli xabar albom bo'lmaydi.
-      ...(voice
-        ? { albumId: null, albumIndex: 0, albumCount: 1, asDocument: false }
-        : chatAlbumMeta(req.body)),
-      readBy: [chatKey(me.role, me.id), me.id]
-    };
-    // Yo'qoladigan taymer yoqilgan suhbatda xabar expiresAt oladi.
-    await saveChatMessages(ctx.parent._adminId, (list, state) => {
-      const timer = state.disappearing[chatConvKey(me.role, me.id, role, id)] || 0;
-      if (timer) {
-        message.expiresAt = new Date(Date.now() + timer * 1000).toISOString();
-      }
-      list.push(message);
+    const created = await createChatMessage(ctx, {
+      role, id, text, file, voice, albumSource: req.body,
+      clientId: chatClientId(req.body && req.body.clientId)
     });
-    await notifyAdminChat(message);
-    return res.status(201).json({ success: true, message });
+    return res.status(created.duplicate ? 200 : 201).json({
+      success: true, message: created.message, disappearing: created.disappearing
+    });
   } catch (e) {
     console.error('Chat send:', e.message);
     res.status(500).json({ success: false, message: 'Xabar yuborilmadi.' });
@@ -1366,13 +1499,28 @@ async function r2ChatObjectExists(client, bucket, key, size) {
 // asDocument yuklansa URL da attachment bo'lmaydi; karta
 // asDocument bayrog'i bilan hujjat bo'lib chiqaveradi).
 const chatUploadInFlight = new Map(); // dedup key -> Promise
+// 1 MB dan kichik faylda (ovozli xabarlar shu yerda) HeadObject
+// tekshiruvi o'tkazib yuboriladi: tekshiruvning o'zi PUT dan
+// sekin emas, lekin bitta ortiqcha round-trip ovoz yuborishni
+// kechiktiradi. Bir xil kalit+bayt bilan PUT idempotent — obyekt
+// allaqachon bo'lsa ham xuddi shu baytlar qayta yoziladi, URL
+// o'zgarmaydi. Katta faylda dedup tekshiruvi saqlanadi.
+const CHAT_DEDUP_HEAD_MIN = 1024 * 1024;
 async function uploadChatFileDedup({ client, bucket, publicUrl, buffer, ext, contentType, contentDisposition }) {
   const key = chatDedupKey(buffer, ext);
   const url = `${String(publicUrl || '').replace(/\/$/, '')}/${key}`;
   const pending = chatUploadInFlight.get(key);
-  if (pending) { try { await pending; } catch { /* o'zimiz qayta urinamiz */ } }
+  if (pending) {
+    try {
+      await pending;
+      // Parallel bir xil upload tugadi — obyekt joyida, qayta
+      // HEAD/PUT shart emas.
+      return { url, key, deduped: true };
+    } catch { /* o'zimiz qayta urinamiz */ }
+  }
   const run = (async () => {
-    if (await r2ChatObjectExists(client, bucket, key, buffer.length)) {
+    if (buffer.length >= CHAT_DEDUP_HEAD_MIN &&
+        await r2ChatObjectExists(client, bucket, key, buffer.length)) {
       return { url, key, deduped: true };
     }
     const { PutObjectCommand } = require('@aws-sdk/client-s3');
@@ -1495,6 +1643,81 @@ app.post('/api/chat/upload', requireConfig, auth, subscriptionGuard, chatLimiter
     } catch (e) {
       console.error('Chat upload:', e.message);
       res.status(500).json({ success: false, message: 'Fayl yuklanmadi.' });
+    }
+  });
+});
+
+// Bir so'rovda yuklash + xabar (umumiy protokol): POST
+// /api/chat/send-file multipart {file, toRole, toId, text,
+// voice (JSON), albumId, albumIndex, albumCount, asDocument,
+// clientId}. Frontend 8 MB gacha shu yo'ldan ketadi (ovozli
+// xabar ham) — avvalgi upload + messages ikki round-trip o'rniga
+// bitta. 8 MB dan katta fayl chunk yo'lida qoladi. clientId
+// takror bo'lsa fayl qayta yuklanmaydi, mavjud xabar qaytadi.
+// Javob: {success, message, disappearing}.
+app.post('/api/chat/send-file', requireConfig, auth, subscriptionGuard, chatLimiter, (req, res) => {
+  uploadChatFile.single('file')(req, res, async (err) => {
+    try {
+      if (err) {
+        return res.status(400).json({ success: false, message: err.code === 'LIMIT_FILE_SIZE'
+          ? CHAT_FILE_TOO_BIG : 'Fayl yuklanmadi.' });
+      }
+      const parent = await currentParent(req, res);
+      if (!parent) return;
+      if (!r2Configured()) return res.status(503).json({ success: false, message: 'R2 ulanmagan!' });
+      if (!req.file || !req.file.buffer.length) {
+        return res.status(400).json({ success: false, message: 'Fayl tanlanmadi!' });
+      }
+      const body = req.body || {};
+      const role = String(body.toRole || '');
+      const id = String(body.toId || '');
+      const text = String(body.text || '').trim().slice(0, 4000);
+      const clientId = chatClientId(body.clientId);
+      // Ovoz meta yuklashdan oldin tekshiriladi (noto'g'ri bo'lsa
+      // R2 ga ortiqcha obyekt tushmaydi).
+      let voice = null;
+      if (body.voice != null && body.voice !== '') {
+        let rawVoice = body.voice;
+        if (typeof rawVoice === 'string') {
+          try { rawVoice = JSON.parse(rawVoice); } catch { rawVoice = null; }
+        }
+        voice = chatVoiceMeta(rawVoice, { type: req.file.mimetype }, false);
+        if (!voice) return res.status(400).json({ success: false, message: 'Ovozli xabar noto‘g‘ri.' });
+      }
+      const ctx = await chatTarget(req, res, role, id, parent);
+      if (!ctx) return;
+      // Retry: xabar allaqachon bor bo'lsa upload ham, yozuv ham yo'q.
+      if (clientId) {
+        const existing = chatFindByClientId(
+          chatMessagesOf(ctx.center), clientId, 'parent', parent.id);
+        if (existing) {
+          const timers = chatDisappearingMap(settingsOf(ctx.center).chat);
+          return res.json({
+            success: true, message: existing,
+            disappearing: timers[chatConvKey('parent', parent.id, role, id)] || 0
+          });
+        }
+      }
+      const asDocument = !voice &&
+        (body.asDocument === '1' || body.asDocument === 'true' || body.asDocument === true);
+      const file = await storeChatUpload(req.file.buffer,
+        req.file.originalname, req.file.mimetype, asDocument);
+      if (voice) file.voice = voice;
+      const created = await createChatMessage(ctx, {
+        role, id, text, file, voice, clientId,
+        albumSource: {
+          albumId: typeof body.albumId === 'string' ? body.albumId : null,
+          albumIndex: Number(body.albumIndex),
+          albumCount: Number(body.albumCount),
+          asDocument
+        }
+      });
+      return res.status(created.duplicate ? 200 : 201).json({
+        success: true, message: created.message, disappearing: created.disappearing
+      });
+    } catch (e) {
+      console.error('Chat send-file:', e.message);
+      res.status(500).json({ success: false, message: 'Xabar yuborilmadi.' });
     }
   });
 });
@@ -1922,3 +2145,11 @@ module.exports.chatPurgeExpired = chatPurgeExpired;
 module.exports.chatApplyEdit = chatApplyEdit;
 module.exports.chatChunkAdd = chatChunkAdd;
 module.exports.CHAT_FILE_TOO_BIG = CHAT_FILE_TOO_BIG;
+module.exports.presenceId = presenceId;
+module.exports.presenceRow = presenceRow;
+module.exports.presenceMapFromRows = presenceMapFromRows;
+module.exports.applyPresenceToContacts = applyPresenceToContacts;
+module.exports.PRESENCE_ONLINE_MS = PRESENCE_ONLINE_MS;
+module.exports.chatClientId = chatClientId;
+module.exports.chatFindByClientId = chatFindByClientId;
+module.exports.CHAT_DEDUP_HEAD_MIN = CHAT_DEDUP_HEAD_MIN;
