@@ -871,17 +871,24 @@ function chatB64Meta(v, maxLen) {
   return (str.length >= 1 && str.length <= maxLen &&
     /^[A-Za-z0-9+/]+={0,2}$/.test(str)) ? str : null;
 }
-// enc {v:1, alg, eph, iv, ct, wrap:{deviceId:{iv,ct}}, senderDevice}
-// Noto'g'ri shakl null (route 400 qaytaradi).
-function chatSanitizeEnc(src) {
-  const v = (src && typeof src === 'object' && !Array.isArray(src)) ? src : null;
-  if (!v || v.v !== 1) return null;
-  const eph = chatPublicKeyMeta(v.eph);
-  const iv = chatB64Meta(v.iv, 32);
-  const ct = chatB64Meta(v.ct, 40000);
-  if (!eph || !iv || !ct) return null;
-  const rawWrap = (v.wrap && typeof v.wrap === 'object' && !Array.isArray(v.wrap))
-    ? v.wrap : null;
+// enc.pendingFor: qabul qiluvchida hali kalit yo'q — xabar faqat
+// yuboruvchi qurilmalariga o'ralgan, 'role:id' shu yerda turadi.
+// Qabul qiluvchi kaliti paydo bo'lgach yuboruvchi rewrap qiladi.
+function chatSanitizePendingFor(raw) {
+  if (raw == null) return null;
+  if (typeof raw !== 'string') return undefined;
+  const i = raw.indexOf(':');
+  if (i <= 0) return undefined;
+  const role = raw.slice(0, i), id = raw.slice(i + 1);
+  if (!CHAT_ROLES.includes(role) || !id || id.length > 100 ||
+      /[\s\u0000-\u001f]/.test(id)) return undefined;
+  return role + ':' + id;
+}
+// wrap sanitize: {deviceId:{iv,ct,via?}} — via rewrap da
+// yuboruvchi identity ochiq kaliti. Yaroqsiz bo'lsa null.
+function chatSanitizeWrap(raw) {
+  const rawWrap = (raw && typeof raw === 'object' && !Array.isArray(raw))
+    ? raw : null;
   if (!rawWrap) return null;
   const entries = Object.entries(rawWrap);
   if (entries.length < 1 || entries.length > 30) return null;
@@ -891,16 +898,79 @@ function chatSanitizeEnc(src) {
     const wIv = chatB64Meta(w.iv, 32);
     const wCt = chatB64Meta(w.ct, 200);
     if (!wIv || !wCt) return null;
-    wrap[deviceId] = { iv: wIv, ct: wCt };
+    const entry = { iv: wIv, ct: wCt };
+    if (w.via != null) {
+      const via = chatPublicKeyMeta(w.via);
+      if (!via) return null;
+      entry.via = via;
+    }
+    wrap[deviceId] = entry;
   }
+  return wrap;
+}
+// enc {v:1, alg, eph, iv, ct, wrap:{deviceId:{iv,ct,via?}},
+// senderDevice, pendingFor?} Noto'g'ri shakl null (400).
+function chatSanitizeEnc(src) {
+  const v = (src && typeof src === 'object' && !Array.isArray(src)) ? src : null;
+  if (!v || v.v !== 1) return null;
+  const eph = chatPublicKeyMeta(v.eph);
+  const iv = chatB64Meta(v.iv, 32);
+  const ct = chatB64Meta(v.ct, 40000);
+  if (!eph || !iv || !ct) return null;
+  const wrap = chatSanitizeWrap(v.wrap);
+  if (!wrap) return null;
+  const pendingFor = chatSanitizePendingFor(v.pendingFor);
+  if (pendingFor === undefined) return null;
   const senderDevice = v.senderDevice == null ? null
     : chatDeviceIdMeta(v.senderDevice);
   if (v.senderDevice != null && !senderDevice) return null;
   return {
     v: 1,
     alg: String(v.alg || 'ECDH-P256+HKDF-SHA256+AES-GCM-256').slice(0, 100),
-    eph, iv, ct, wrap, senderDevice
+    eph, iv, ct, wrap, senderDevice,
+    ...(pendingFor ? { pendingFor } : {})
   };
+}
+// O'zim yuborgan pending xabarlar: qabul qiluvchi kalitlari
+// ro'yxatdan o'tgan bo'lsa birga qaytadi (rewrap uchun).
+// pendingFor xabar qabul qiluvchisiga mos kelmasa kalit berilmaydi.
+function chatPendingForSender(messages, keys, meKey) {
+  const map = chatKeysMap({ keys });
+  const out = [];
+  for (const m of (messages || [])) {
+    if (!m || !m.from || !m.to || !m.enc || !m.enc.pendingFor) continue;
+    if (chatKey(m.from.role, m.from.id) !== meKey) continue;
+    const pendingFor = chatSanitizePendingFor(m.enc.pendingFor);
+    if (!pendingFor) continue;
+    const i = pendingFor.indexOf(':');
+    const recipient = { role: pendingFor.slice(0, i), id: pendingFor.slice(i + 1) };
+    let recipientKeys = [];
+    if (pendingFor === chatKey(m.to.role, m.to.id) && map[pendingFor]) {
+      recipientKeys = Object.entries(map[pendingFor].devices)
+        .map(([deviceId, d]) => ({ deviceId, publicKey: d.publicKey }));
+    }
+    out.push({ messageId: String(m.id), enc: m.enc, pendingFor, recipient, recipientKeys });
+    if (out.length >= 100) break;
+  }
+  return out;
+}
+// Rewrap qo'llash (sof mantiq): faqat yuboruvchining o'zi,
+// wrap lar mavjudlariga qo'shiladi, pendingFor tozalanadi.
+// wrap har birida via (yuboruvchi ochiq kaliti) bo'lishi shart.
+function chatApplyRewrap(messages, messageId, meKey, rawWrap) {
+  const m = (messages || []).find(x => x && String(x.id) === String(messageId));
+  if (!m) return { error: 'not_found' };
+  if (!m.from || chatKey(m.from.role, m.from.id) !== meKey) {
+    return { error: 'not_own' };
+  }
+  if (!m.enc || !m.enc.pendingFor) return { message: m, already: true };
+  const wrap = chatSanitizeWrap(rawWrap);
+  if (!wrap || Object.values(wrap).some(w => !w.via)) return { error: 'bad_wrap' };
+  const merged = { ...(m.enc.wrap || {}), ...wrap };
+  if (Object.keys(merged).length > 30) return { error: 'bad_wrap' };
+  m.enc = { ...m.enc, wrap: merged };
+  delete m.enc.pendingFor;
+  return { message: m };
 }
 function chatIsEnc(m) {
   return !!(m && m.enc && typeof m.enc === 'object' && m.enc.v === 1);
@@ -1793,6 +1863,61 @@ app.post('/api/chat/keys/list', requireConfig, auth, subscriptionGuard, chatLimi
   }
 });
 
+// Pending xabarlar: o'zim yuborgan, qabul qiluvchida kalit
+// bo'lmagani uchun yetkazilishi kutilayotgan enc xabarlar.
+// Qabul qiluvchi kaliti paydo bo'lgan bo'lsa recipientKeys bilan
+// qaytadi — mijoz rewrap qilib /api/chat/rewrap ga yuboradi.
+app.post('/api/chat/pending', requireConfig, auth, subscriptionGuard, chatLimiter, async (req, res) => {
+  try {
+    const parent = await currentParent(req, res);
+    if (!parent) return;
+    const data = await chatContactsData(parent);
+    if (!data) return res.status(404).json({ success: false, message: 'Markaz topilmadi.' });
+    const me = { role: 'parent', id: String(parent.id) };
+    const chat = settingsOf(data.center).chat;
+    const pending = chatPendingForSender(
+      chatMessagesOf(data.center), chat && chat.keys, chatKey(me.role, me.id));
+    return res.json({ success: true, me, pending });
+  } catch (e) {
+    console.error('Chat pending:', e.message);
+    res.status(500).json({ success: false, message: 'Pending xabarlar yuklanmadi.' });
+  }
+});
+
+// Rewrap: faqat xabar yuboruvchisi content kalitni qabul
+// qiluvchi qurilmalariga qayta o'rab yuboradi {messageId, wrap}.
+// Wrap lar qo'shiladi, enc.pendingFor tozalanadi.
+app.post('/api/chat/rewrap', requireConfig, auth, subscriptionGuard, chatLimiter, async (req, res) => {
+  try {
+    const messageId = String((req.body && req.body.messageId) || '').trim();
+    if (!messageId) {
+      return res.status(400).json({ success: false, message: 'Xabar tanlanmadi.' });
+    }
+    const parent = await currentParent(req, res);
+    if (!parent) return;
+    const meKey = chatKey('parent', parent.id);
+    let result = { error: 'not_found' };
+    await saveChatMessages(String(parent._adminId || ''), (list) => {
+      result = chatApplyRewrap(list, messageId, meKey, req.body && req.body.wrap);
+      return !!(result.message && !result.already);
+    });
+    if (result.error === 'not_own') {
+      return res.status(403).json({ success: false, message: "Faqat o'z xabaringizni yetkazishingiz mumkin." });
+    }
+    if (result.error === 'bad_wrap') {
+      return res.status(400).json({ success: false, message: 'Shifrlangan kalit noto‘g‘ri.' });
+    }
+    if (result.error) {
+      return res.status(404).json({ success: false, message: 'Xabar topilmadi.' });
+    }
+    return res.json({ success: true, message: result.message,
+      already: !!result.already });
+  } catch (e) {
+    console.error('Chat rewrap:', e.message);
+    res.status(500).json({ success: false, message: 'Xabar yetkazilmadi.' });
+  }
+});
+
 app.post('/api/chat/messages', requireConfig, auth, subscriptionGuard, chatLimiter, async (req, res) => {
   try {
     const role = String((req.body && req.body.toRole) || '');
@@ -2666,6 +2791,10 @@ module.exports.chatMessageForwardable = chatMessageForwardable;
 module.exports.chatBuildForward = chatBuildForward;
 module.exports.CHAT_FORWARD_MAX = CHAT_FORWARD_MAX;
 module.exports.chatSanitizeEnc = chatSanitizeEnc;
+module.exports.chatSanitizeWrap = chatSanitizeWrap;
+module.exports.chatSanitizePendingFor = chatSanitizePendingFor;
+module.exports.chatPendingForSender = chatPendingForSender;
+module.exports.chatApplyRewrap = chatApplyRewrap;
 module.exports.chatIsEnc = chatIsEnc;
 module.exports.chatNormalizeEnc = chatNormalizeEnc;
 module.exports.chatDeviceIdMeta = chatDeviceIdMeta;

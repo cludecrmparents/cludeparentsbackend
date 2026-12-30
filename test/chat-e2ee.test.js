@@ -9,7 +9,9 @@ const {
   chatSanitizeEnc, chatIsEnc, chatNormalizeEnc, chatDeviceIdMeta,
   chatPublicKeyMeta, chatKeysMap, chatRegisterKey, chatKeysForTargets,
   chatNotifyBody, chatApplyEdit, chatBuildForward, chatContactStats,
-  chatMessagesOf, CHAT_E2EE_PREVIEW, CHAT_E2EE_MAX_DEVICES
+  chatMessagesOf, CHAT_E2EE_PREVIEW, CHAT_E2EE_MAX_DEVICES,
+  chatSanitizeWrap, chatSanitizePendingFor, chatPendingForSender,
+  chatApplyRewrap
 } = require('../server');
 
 const X = 'A'.repeat(43), Y = 'B'.repeat(43);
@@ -247,4 +249,65 @@ test('keys endpointlari mavjud (404 emas; envsiz 503)', async () => {
   } finally {
     await new Promise(r => server.close(r));
   }
+});
+
+test('pending: sanitize pendingFor + wrap.via saqlanadi, buzilgani rad', () => {
+  const out = chatSanitizeEnc(enc({
+    pendingFor: 'parent:p1',
+    wrap: { device1234: { iv: 'aXY=', ct: 'Y3Q=', via: PUB } }
+  }));
+  assert.strictEqual(out.pendingFor, 'parent:p1');
+  assert.deepStrictEqual(out.wrap.device1234.via, PUB);
+  assert.strictEqual(chatSanitizeEnc(enc({ pendingFor: 'begona:p1' })), null);
+  assert.strictEqual(chatSanitizeEnc(enc({ pendingFor: 'parent:' })), null);
+  assert.strictEqual(chatSanitizeEnc(enc({
+    wrap: { device1234: { iv: 'aXY=', ct: 'Y3Q=', via: { ...PUB, x: 'qisqa' } } }
+  })), null);
+  assert.strictEqual(chatSanitizePendingFor('teacher:t9'), 'teacher:t9');
+  assert.ok(chatSanitizeWrap({ device1234: { iv: 'aXY=', ct: 'Y3Q=' } }));
+});
+
+test('pending: faqat o‘z yuborganim + qabul qiluvchi kalitlari', () => {
+  const keys = { 'teacher:t1': { devices: {
+    device9999: { publicKey: PUB, updatedAt: '2026-12-31T10:00:00.000Z' } } } };
+  const mine = msg({ id: 'pend1',
+    from: { role: 'parent', id: 'p1', name: 'Ota Ona' },
+    to: { role: 'teacher', id: 't1', name: 'Ustoz' },
+    enc: enc({ pendingFor: 'teacher:t1' }) });
+  const theirs = msg({ id: 'pend2', enc: enc({ pendingFor: 'parent:p1' }) });
+  const plain = msg({ id: 'plain1', enc: undefined, text: 'salom' });
+  const out = chatPendingForSender([mine, theirs, plain], keys, 'parent:p1');
+  assert.strictEqual(out.length, 1);
+  assert.strictEqual(out[0].messageId, 'pend1');
+  assert.deepStrictEqual(out[0].recipient, { role: 'teacher', id: 't1' });
+  assert.strictEqual(out[0].recipientKeys.length, 1);
+  assert.strictEqual(out[0].recipientKeys[0].deviceId, 'device9999');
+  // Kalit hali yo'q bo'lsa recipientKeys bo'sh (keyin yana so'raladi).
+  const noKeys = chatPendingForSender([mine], {}, 'parent:p1');
+  assert.deepStrictEqual(noKeys[0].recipientKeys, []);
+});
+
+test('rewrap: faqat yuboruvchi, wrap qo‘shiladi, pendingFor tozalanadi', () => {
+  const list = [msg({ id: 'pend1',
+    from: { role: 'parent', id: 'p1', name: 'Ota Ona' },
+    to: { role: 'teacher', id: 't1', name: 'Ustoz' },
+    enc: enc({ pendingFor: 'teacher:t1' }) })];
+  const wrap = { device9999: { iv: 'aXY=', ct: 'Y3Q=', via: PUB } };
+  // Begona yuboruvchi bo'lmagan odam rewrap qila olmaydi.
+  assert.strictEqual(
+    chatApplyRewrap(list, 'pend1', 'teacher:t1', wrap).error, 'not_own');
+  assert.strictEqual(list[0].enc.pendingFor, 'teacher:t1');
+  // via siz wrap rad etiladi.
+  assert.strictEqual(chatApplyRewrap(list, 'pend1', 'parent:p1',
+    { device9999: { iv: 'aXY=', ct: 'Y3Q=' } }).error, 'bad_wrap');
+  const out = chatApplyRewrap(list, 'pend1', 'parent:p1', wrap);
+  assert.ok(out.message);
+  assert.strictEqual(out.message.enc.pendingFor, undefined);
+  assert.deepStrictEqual(out.message.enc.wrap.device9999.via, PUB);
+  assert.ok(out.message.enc.wrap.device1234, 'eski wrap saqlanadi');
+  // Qayta rewrap idempotent.
+  assert.strictEqual(
+    chatApplyRewrap(list, 'pend1', 'parent:p1', wrap).already, true);
+  assert.strictEqual(
+    chatApplyRewrap(list, 'yoq', 'parent:p1', wrap).error, 'not_found');
 });
