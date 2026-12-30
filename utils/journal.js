@@ -148,6 +148,8 @@ function entryOut(entry, group, members, teacherName) {
     homework: hw && (hw.text || hw.link)
       ? { text: String(hw.text || ''), link: String(hw.link || ''), deadline: hw.deadline ? String(hw.deadline).slice(0, 10) : null }
       : null,
+    // Savolli uy vazifasi bog'lanishi (telegramsettings.homework).
+    homeworkAssignmentId: entry.homeworkAssignmentId ? String(entry.homeworkAssignmentId) : null,
     stats: entryStats(entry, members ? members.length : null),
     createdAt: entry.createdAt || null,
     updatedAt: entry.updatedAt || null
@@ -209,7 +211,8 @@ function studentJournalView(entries, studentId, groupIds, groupById, today) {
         submitNote: mark ? mark.submitNote : '',
         submittedAt: mark ? mark.submittedAt : null,
         grade: mark ? mark.grade : null,
-        comment: mark ? mark.comment : ''
+        comment: mark ? mark.comment : '',
+        homeworkAssignmentId: e.homeworkAssignmentId ? String(e.homeworkAssignmentId) : null
       });
     }
     if (mark && mark.grade !== null) {

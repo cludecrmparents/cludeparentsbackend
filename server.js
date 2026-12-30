@@ -10,6 +10,7 @@ const rateLimit = require('express-rate-limit');
 const { createClient } = require('@supabase/supabase-js');
 const { getBuildInfo } = require('./utils/buildInfo');
 const journalSvc = require('./utils/journal');
+const homeworkSvc = require('./utils/homework');
 
 const app = express();
 const PORT = process.env.PORT || 5002;
@@ -277,6 +278,16 @@ function studentJournal(center, studentId, childGroups, allGroups) {
   return view;
 }
 
+// Savolli uy vazifasi (imtihon emas): faqat shu farzand guruhlari
+// vazifalari va o'z holati/natijasi. To'g'ri javoblar chiqmaydi —
+// ro'yxatda savollar umuman yo'q (utils/homework summary).
+function childHomework(center, studentId, childGroups, allGroups) {
+  const groupIds = new Set((childGroups || []).map(idOf));
+  const groupById = new Map((allGroups || []).map(g => [idOf(g), g]));
+  return homeworkSvc.homeworkListView(
+    center, studentId, groupIds, groupById, tashkentDay(new Date()));
+}
+
 async function childDashboard(student) {
   const sid = idOf(student), adminId = adminOf(student);
   const [teacher, center, allGroups, payments, attendances, debts] = await Promise.all([
@@ -368,6 +379,8 @@ async function childDashboard(student) {
     },
     exams,
     journal: studentJournal(center, sid, groups, allGroups),
+    // Savolli uy vazifasi kartasi (faqat o'qish).
+    homeworkAssignments: childHomework(center, sid, groups, allGroups),
     // Tanga balansi students.totalxp da; xarid/tarix faqat shu farzandniki.
     coinBalance: money(pick(student, 'totalxp', 'totalXp', 'coin', 'tanga')),
     marketPurchases: studentMarketPurchases(center, sid),
@@ -645,6 +658,37 @@ app.get('/api/parent/dashboard', requireConfig, auth, subscriptionGuard, async (
     }
   } catch (e) {
     console.error('Parent dashboard:', e.message);
+    res.status(500).json({ success: false, message: 'Ma’lumot yuklanmadi.' });
+  }
+});
+
+// Savolli uy vazifasi: faqat biriktirilgan farzandniki. Biriktirilmagan
+// farzand so'ralsa 404 — boshqa bolaning vazifasi/natijasi chiqmaydi.
+app.get('/api/parent/homework/:studentId', requireConfig, auth, subscriptionGuard, async (req, res) => {
+  try {
+    const parent = await findParentById(req.parent.parentId, req.parent.parentAdminId);
+    if (!parent) return res.status(401).json({ success: false, message: 'Foydalanuvchi topilmadi.' });
+    if (Number(req.parent.pv || 0) !== Number(parent.tokenVersion || 0)) {
+      return res.status(401).json({ success: false, message: 'Sessiya tugagan. Qayta kiring.' });
+    }
+    const linked = await linkedPeople(parent);
+    const student = linked.students.find(s => idOf(s) === String(req.params.studentId));
+    if (!student) return res.status(404).json({ success: false, message: 'Farzand topilmadi.' });
+    const sid = idOf(student), adminId = adminOf(student);
+    const [center, allGroups] = await Promise.all([
+      one('admincustomers', adminId),
+      rowsAll('groups')
+    ]);
+    const groupIds = (pick(student, 'groupids', 'groupIds') || []).map(String);
+    const groups = allGroups.filter(g => String(adminOf(g)) === String(adminId) &&
+      (groupIds.includes(idOf(g)) || (Array.isArray(g.students) && g.students.map(String).includes(sid))));
+    return res.json({
+      success: true,
+      studentId: sid,
+      ...childHomework(center, sid, groups, allGroups)
+    });
+  } catch (e) {
+    console.error('Parent homework:', e.message);
     res.status(500).json({ success: false, message: 'Ma’lumot yuklanmadi.' });
   }
 });
@@ -2632,3 +2676,5 @@ module.exports.CHAT_E2EE_MAX_DEVICES = CHAT_E2EE_MAX_DEVICES;
 
 module.exports.studentJournal = studentJournal;
 module.exports.journalSvc = journalSvc;
+module.exports.childHomework = childHomework;
+module.exports.homeworkSvc = homeworkSvc;
