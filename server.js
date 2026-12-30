@@ -127,9 +127,11 @@ function subscriptionBlock(center, now) {
   return {
     code: expired ? 'subscription_expired' : 'no_subscription',
     endDate: expired ? endRaw : null,
-    message: (expired ? "Markaz obunasi tugagan. " : "Markaz obunasi yo'q. ") +
-      "To'lov qilinmaguncha panelga kira olmaysiz. Ma'lumotlaringiz o'chmagan — " +
-      "obuna yangilangach qayta kira olasiz. Markaz rahbariyatiga murojaat qiling."
+    message: (expired
+        ? "Obuna muddati tugagan. Yangilash uchun administrator bilan bog'laning. "
+        : "Obuna ulanmagan. Yangilash uchun administrator bilan bog'laning. ") +
+      "Ma'lumotlaringiz o'chmagan — obuna yangilangach qayta kira olasiz. " +
+      "📞 +998 90 106 29 11 · Telegram: @clude_crm"
   };
 }
 async function subscriptionGuardFor(adminId, res) {
