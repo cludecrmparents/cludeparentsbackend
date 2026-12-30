@@ -61,7 +61,7 @@ test('obuna tugagan markaz ota-onani kiritmaydi, faol obuna o‘tadi', () => {
 test('studentExams faqat shu o‘quvchi bahosini beradi', () => {
   const { studentExams } = require('../server');
   const center = { telegramsettings: { exams: [
-    { id: 'e1', name: 'Oraliq', date: '2026-12-20', groupId: 'g1', maxScore: 100, scores: { s1: 85, s2: 40 } },
+    { id: 'e1', name: 'Oraliq', date: '2026-12-20', deadline: '2026-12-20T18:00:00+05:00', groupId: 'g1', maxScore: 100, scores: { s1: 85, s2: 40 } },
     { id: 'e2', name: 'Yakuniy', date: '2026-12-22', groupId: 'g1', maxScore: 50, scores: { s2: 50 } },
     { id: 'e3', name: 'Eski', date: '2026-11-01', groupId: 'g9', maxScore: 10, scores: { s1: 7 } }
   ] } };
@@ -71,6 +71,8 @@ test('studentExams faqat shu o‘quvchi bahosini beradi', () => {
   assert.equal(out[0].score, 85);
   assert.equal(out[0].percent, 85);
   assert.equal(out[0].groupName, 'CEFR gr');
+  assert.equal(out[0].deadline, '2026-12-20T13:00:00.000Z');
+  assert.equal(out[1].deadline, null);
   assert.equal(JSON.stringify(out).includes('40'), false);
   assert.deepEqual(studentExams(null, 's1', []), []);
   assert.deepEqual(studentExams({ telegramsettings: 'buzilgan' }, 's1', []), []);

@@ -201,6 +201,9 @@ function studentExams(center, studentId, groups) {
       const g = (groups || []).find(x => idOf(x) === String(e.groupId || ''));
       return {
         id: String(e.id), name: e.name || '', date: String(e.date || '').slice(0, 10),
+        // Topshirish muddati (o'qituvchi qo'ygan bo'lsa) — ota-ona ko'radi.
+        deadline: e.deadline && !isNaN(Date.parse(e.deadline))
+          ? new Date(e.deadline).toISOString() : null,
         groupId: String(e.groupId || ''), groupName: g ? (g.name || '') : '',
         subject: g ? (g.subject || '') : '',
         score: Number.isFinite(score) ? score : null, maxScore,
