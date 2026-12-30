@@ -239,6 +239,8 @@ test('albom + o‘chirish: egizak qoladi, o‘zi uchun o‘chirish R2 ga tegmayd
   let r = chatApplyDelete(list, ['a0'], 'p1', 'c1', false);
   assert.deepEqual(r.removed, []);
   assert.equal(chatDeletedFor(list[0], 'parent', 'p1'), true);
+  assert.equal(chatDeletedFor(list[1], 'parent', 'p1'), false);
+  assert.equal(list[1].text, 'Rasmlar'); // izoh qolgan elementda ham
   assert.equal(chatDeletedFor(list[0], 'teacher', 't1'), false);
   await deleteChatFilesFromR2(r.removed, list, 'c1',
     { client: mock.client, bucket: BUCKET, publicUrl: PUB });
@@ -250,6 +252,9 @@ test('albom + o‘chirish: egizak qoladi, o‘zi uchun o‘chirish R2 ga tegmayd
   r = chatApplyDelete(list, ['a0'], 'p1', 'c1', true);
   assert.deepEqual(r.deleted, ['a0']);
   assert.deepEqual(list.map(m => m.id), ['a1']);
+  assert.equal(list[0].albumId, null); // bitta qolsa oddiy xabar
+  assert.equal(list[0].albumCount, 1);
+  assert.equal(list[0].text, 'Rasmlar'); // izoh saqlandi
   await deleteChatFilesFromR2(r.removed, list, 'c1',
     { client: mock.client, bucket: BUCKET, publicUrl: PUB });
   assert.deepEqual(mock.calls.del, []);

@@ -1081,22 +1081,67 @@ function chatMessageDeletable(msg, parentId, centerId) {
   return chatKey(msg.from.role, msg.from.id) === me ||
     chatKey(msg.to.role, msg.to.id) === me;
 }
+// Albom elementi o'chirilganda qolganlar: izoh o'chirilgan
+// elementda bo'lsa birinchi qolganiga ko'chadi (frontend birinchi
+// matnni ko'rsatadi — ikki marta chiqmaydi). forBoth da qolganlar
+// qayta raqamlanadi, bitta qolsa oddiy xabar bo'ladi. Faqat o'zi
+// uchun o'chirishda albumCount tegilmaydi (suhbatdoshda butun).
+function chatFixAlbumsAfterDelete(universe, removed, parentId, centerId, forBoth) {
+  const gone = new Set(removed.map(m => String(m.id)));
+  const seen = new Set();
+  for (const m of removed) {
+    const meta = chatAlbumMeta(m);
+    if (!meta.albumId || !m.from || !m.to) continue;
+    const pair = [chatKey(m.from.role, m.from.id),
+      chatKey(m.to.role, m.to.id)].sort().join('|');
+    const key = meta.albumId + '|' + pair;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const siblings = universe.filter(x => x && x.from && x.to &&
+      chatAlbumMeta(x).albumId === meta.albumId &&
+      (!x.centerId || String(x.centerId) === String(centerId)) &&
+      [chatKey(x.from.role, x.from.id), chatKey(x.to.role, x.to.id)]
+        .sort().join('|') === pair)
+      .sort((a, b) => chatAlbumMeta(a).albumIndex - chatAlbumMeta(b).albumIndex);
+    let rest = siblings.filter(x => !gone.has(String(x.id)));
+    if (!forBoth) rest = rest.filter(x => !chatDeletedFor(x, 'parent', parentId));
+    if (!rest.length) continue;
+    const caption = siblings.map(x => String(x.text || ''))
+      .find(t => t.trim());
+    if (caption && !rest.some(x => String(x.text || '').trim())) {
+      rest[0].text = caption;
+    }
+    if (forBoth) {
+      if (rest.length === 1) {
+        rest[0].albumId = null;
+        rest[0].albumIndex = 0;
+        rest[0].albumCount = 1;
+      } else {
+        rest.forEach((x, i) => { x.albumIndex = i; x.albumCount = rest.length; });
+      }
+    }
+  }
+}
 // O'chirishni ro'yxatga qo'llaydi (joyida o'zgartiradi):
 // forBoth=true — xabar butunlay ketadi (removed ga tushadi, fayli
 // R2 dan ham o'chadi); forBoth=false — faqat ota-onaning o'zi
 // uchun: deletedFor ga 'parent:<id>' qo'shiladi, xabar va fayl
-// suhbatdosh uchun joyida qoladi. Qaytaradi: {deleted:[id...],
-// removed:[msg...]} — deleted ikkala holatda ham o'chgan id lar.
+// suhbatdosh uchun joyida qoladi. Albom elementma-element o'chadi.
+// Qaytaradi: {deleted:[id...], removed:[msg...]} — deleted ikkala
+// holatda ham o'chgan id lar.
 function chatApplyDelete(list, ids, parentId, centerId, forBoth) {
   const wanted = new Set((ids || []).map(String));
+  const universe = list.slice();
   const deleted = [];
   const removed = [];
+  const gone = [];
   const kept = [];
   for (const m of list) {
     if (!wanted.has(String(m.id)) || !chatMessageDeletable(m, parentId, centerId)) {
       kept.push(m);
       continue;
     }
+    gone.push(m);
     if (forBoth) {
       deleted.push(String(m.id));
       removed.push(m);
@@ -1106,6 +1151,9 @@ function chatApplyDelete(list, ids, parentId, centerId, forBoth) {
     }
   }
   list.splice(0, list.length, ...kept);
+  if (gone.length) {
+    chatFixAlbumsAfterDelete(universe, gone, parentId, centerId, !!forBoth);
+  }
   return { deleted, removed };
 }
 // Tahrirlash: FAQAT sof matn xabari, faqat o'z xabari (from
