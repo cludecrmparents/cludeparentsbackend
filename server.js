@@ -672,6 +672,56 @@ function chatVoicePreview(msg) {
   const voice = chatVoiceOf(msg);
   return voice ? '🎤 Ovozli xabar (' + chatVoiceDurationLabel(voice.duration) + ')' : null;
 }
+// Joylashuv (Telegramdek): message.location = {lat, lng, label?}.
+// Koordinata aniq son bo'lishi shart (lat -90..90, lng -180..180),
+// label ixtiyoriy qisqa matn. Buzilgan qiymat null — xabar
+// joylashuvsiz chiqadi, preview ham buzilmaydi.
+function chatLocationMeta(src) {
+  const v = (src && typeof src === 'object' && !Array.isArray(src)) ? src : null;
+  if (!v) return null;
+  const lat = Number(v.lat);
+  const lng = Number(v.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+  const out = { lat: Math.round(lat * 1e7) / 1e7, lng: Math.round(lng * 1e7) / 1e7 };
+  const label = String(v.label || '').trim().slice(0, 200);
+  if (label) out.label = label;
+  return out;
+}
+function chatLocationOf(m) {
+  return (m && typeof m === 'object') ? chatLocationMeta(m.location) : null;
+}
+function chatLocationPreview(msg) {
+  return chatLocationOf(msg) ? '📍 Joylashuv' : null;
+}
+function chatNormalizeLocation(m) {
+  if (m && typeof m === 'object') {
+    const loc = chatLocationOf(m);
+    if (loc) m.location = loc;
+    else delete m.location;
+  }
+  return m;
+}
+// Forward qilingan xabar (Telegramdek): message.forwardedFrom =
+// {role, id, name} — asl yuboruvchi. Qayta forward qilinsa ham asl
+// yuboruvchi saqlanadi. Buzilgan qiymat tashlab yuboriladi.
+function chatForwardedFromMeta(src) {
+  const v = (src && typeof src === 'object' && !Array.isArray(src)) ? src : null;
+  if (!v || !CHAT_ROLES.includes(String(v.role || '')) || !String(v.id || '').trim()) return null;
+  return {
+    role: String(v.role),
+    id: String(v.id).slice(0, 100),
+    name: String(v.name || '').trim().slice(0, 200) || 'Foydalanuvchi'
+  };
+}
+function chatNormalizeForwarded(m) {
+  if (m && typeof m === 'object') {
+    const fwd = chatForwardedFromMeta(m.forwardedFrom);
+    if (fwd) m.forwardedFrom = fwd;
+    else delete m.forwardedFrom;
+  }
+  return m;
+}
 // Yo'qoladigan xabarlar (umumiy protokol): taymer markaz
 // telegramsettings.chat.disappearing = {convKey: seconds},
 // convKey = [chatKey(from), chatKey(to)].sort().join('|')
@@ -723,7 +773,7 @@ function chatRawMessagesOf(center) {
   const chat = settingsOf(center).chat;
   const list = chat && Array.isArray(chat.messages) ? chat.messages : [];
   return list.filter(m => m && typeof m === 'object' && m.id && m.from && m.to)
-    .slice(-1000).map(m => chatNormalizeVoice(chatNormalizeAlbum(m)));
+    .slice(-1000).map(m => chatNormalizeForwarded(chatNormalizeLocation(chatNormalizeVoice(chatNormalizeAlbum(m)))));
 }
 // O'qishda muddati o'tganlar ko'rinmaydi; yozuv yo'lida
 // (saveChatMessages) ular JSON dan ham butunlay tozalanadi.
@@ -896,11 +946,14 @@ function chatContactStats(contacts, messages, me, disappearing) {
       const voiceText = chatVoicePreview(m);
       const norm = chatNormalizeVoice({ ...m, file: m.file ? { ...m.file } : null });
       c.lastText = chatIsSystem(m) ? chatSystemText(m)
-        : albumText || voiceText || m.text || (m.file ? (m.file.name || 'Fayl') : '');
+        : albumText || voiceText || m.text || chatLocationPreview(m) ||
+          (m.file ? (m.file.name || 'Fayl') : '');
       c.lastMessage = {
         text: albumInfo ? albumInfo.caption : (m.text || ''),
         file: norm.file || null, createdAt: m.createdAt || null,
         voice: norm.voice || null,
+        location: chatLocationOf(m),
+        forwardedFrom: chatForwardedFromMeta(m.forwardedFrom),
         type: m.type || null, system: m.system || null,
         editedAt: m.editedAt || null, expiresAt: m.expiresAt || null,
         fromMe: fromKey === myKey, ...meta
@@ -1016,7 +1069,8 @@ function chatApplyEdit(list, messageId, parentId, centerId, rawText, nowIso) {
       (msg.centerId && String(msg.centerId) !== String(centerId))) {
     return { error: 'not_found' };
   }
-  if (msg.file || chatVoiceOf(msg) ||
+  if (msg.file || chatVoiceOf(msg) || chatLocationOf(msg) ||
+      chatForwardedFromMeta(msg.forwardedFrom) ||
       (typeof msg.albumId === 'string' && msg.albumId.trim())) {
     return { error: 'not_text' };
   }
@@ -1264,7 +1318,8 @@ async function notifyAdminChat(message) {
         : file && String(file.type || '').startsWith('video/') ? 'video'
         : file && String(file.type || '').startsWith('image/') ? 'rasm' : 'fayl') + ' yubordi'
       : null;
-    const body = chatVoicePreview(message) || String(message.text || '').trim() || albumBody || (file
+    const body = chatVoicePreview(message) || String(message.text || '').trim() ||
+      chatLocationPreview(message) || albumBody || (file
       ? (!meta.asDocument && String(file.type || '').startsWith('image/') ? 'Rasm yubordi'
         : !meta.asDocument && String(file.type || '').startsWith('video/') ? 'Video yubordi'
         : 'Fayl yubordi: ' + String(file.name || 'fayl'))
@@ -1300,7 +1355,7 @@ const chatLimiter = rateLimit({ windowMs: 60 * 1000, max: 120, standardHeaders: 
 // mavjud xabar qaytadi (yangi yozuv yo'q), yo'qoladigan taymer
 // expiresAt qo'yadi. Admin bildirishnomasi kutilmaydi
 // (fire-and-forget) — push yozuvi xabar javobini sekinlashtirmaydi.
-async function createChatMessage(ctx, { role, id, text, file, voice, albumSource, clientId }) {
+async function createChatMessage(ctx, { role, id, text, file, voice, albumSource, clientId, location, forwardedFrom }) {
   const me = chatMe(ctx.parent);
   const message = {
     id: crypto.randomUUID(),
@@ -1309,11 +1364,13 @@ async function createChatMessage(ctx, { role, id, text, file, voice, albumSource
     to: { role, id: String(id), name: ctx.contact.name },
     text, file, createdAt: new Date().toISOString(),
     ...(voice ? { voice } : {}),
+    ...(location ? { location } : {}),
+    ...(forwardedFrom ? { forwardedFrom } : {}),
     ...(clientId ? { clientId } : {}),
     // Albom/hujjat maydonlari sanitizatsiya bilan saqlanadi va
     // javobda ham, pollda ham aynan shu ko'rinishda qaytadi.
     // Ovozli xabar albom bo'lmaydi.
-    ...(voice
+    ...(voice || location
       ? { albumId: null, albumIndex: 0, albumCount: 1, asDocument: false }
       : chatAlbumMeta(albumSource)),
     readBy: [chatKey(me.role, me.id), me.id]
@@ -1345,7 +1402,15 @@ app.post('/api/chat/messages', requireConfig, auth, subscriptionGuard, chatLimit
     }
     const file = chatValidateFile(req.body && req.body.file);
     if (file === undefined) return res.status(400).json({ success: false, message: 'Fayl noto‘g‘ri.' });
-    if (!text && !file) return res.status(400).json({ success: false, message: 'Xabar bo‘sh.' });
+    // Joylashuv alohida xabar: matn/fayl bilan aralashmaydi.
+    let location = null;
+    if (req.body && req.body.location != null) {
+      location = chatLocationMeta(req.body.location);
+      if (!location || file) {
+        return res.status(400).json({ success: false, message: 'Joylashuv noto‘g‘ri.' });
+      }
+    }
+    if (!text && !file && !location) return res.status(400).json({ success: false, message: 'Xabar bo‘sh.' });
     // Ovozli xabar: voice message.voice da ham, file.voice da ham
     // kelishi mumkin (kanonik protokol) — ikkalasi ham qabul
     // qilinadi, saqlashda ikkala joyga ham yoziladi.
@@ -1362,7 +1427,8 @@ app.post('/api/chat/messages', requireConfig, auth, subscriptionGuard, chatLimit
     const ctx = await chatTarget(req, res, role, id);
     if (!ctx) return;
     const created = await createChatMessage(ctx, {
-      role, id, text, file, voice, albumSource: req.body,
+      role, id, text: location ? '' : text, file, voice, location,
+      albumSource: req.body,
       clientId: chatClientId(req.body && req.body.clientId)
     });
     return res.status(created.duplicate ? 200 : 201).json({
@@ -1454,6 +1520,175 @@ app.post('/api/chat/disappearing', requireConfig, auth, subscriptionGuard, chatL
   } catch (e) {
     console.error('Chat disappearing:', e.message);
     res.status(500).json({ success: false, message: 'Taymer saqlanmadi.' });
+  }
+});
+
+// ===== Forward qilish (Telegramdek, ko'pi bilan 40 ta) =====
+// POST /api/chat/forward {ids, toRole, toId, clientId?} — manba
+// xabarlar faqat ota-ona o'zi qatnashgan (from/to parent:<id>),
+// o'z markazi suhbatlaridan olinadi; begona/o'zi uchun o'chirilgan/
+// tizim/muddati o'tgan xabar forward bo'lmaydi. Qabul qiluvchi
+// chatTarget orqali tekshiriladi (faqat o'z markazi kontakti).
+// Tartib suhbatdagi tartibda saqlanadi; media/ovoz/fayl URL i
+// qayta ishlatiladi (qayta yuklash yo'q), caption saqlanadi,
+// albom yangi albumId bilan qayta guruhlanadi (qisman tanlansa
+// ham caption birinchi elementga o'tadi). forwardedFrom — asl
+// yuboruvchi (qayta forwardda ham o'sha qoladi).
+const CHAT_FORWARD_MAX = 40;
+function chatForwardIds(body) {
+  const raw = body && body.ids;
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > CHAT_FORWARD_MAX) return null;
+  const ids = [...new Set(raw
+    .map(v => (typeof v === 'string' || typeof v === 'number') ? String(v).trim() : '')
+    .filter(Boolean))];
+  return ids.length ? ids : null;
+}
+function chatMessageForwardable(msg, parentId, centerId, nowMs) {
+  if (!msg || !msg.from || !msg.to || chatIsSystem(msg)) return false;
+  if (msg.centerId && String(msg.centerId) !== String(centerId)) return false;
+  if (chatIsExpired(msg, nowMs)) return false;
+  if (chatDeletedFor(msg, 'parent', parentId)) return false;
+  const me = chatKey('parent', parentId);
+  return chatKey(msg.from.role, msg.from.id) === me ||
+    chatKey(msg.to.role, msg.to.id) === me;
+}
+// Sof mantiq: list ichidan forward nusxalarini yasaydi (list ga
+// qo'shmaydi — route saveChatMessages ichida push qiladi).
+// Qaytaradi: {messages:[...]} yoki {error:'not_found'} — bitta
+// xabar ham topilmasa/forward bo'lmasa hech narsa yuborilmaydi.
+function chatBuildForward(list, ids, me, target, centerId, opts) {
+  const o = opts || {};
+  const wanted = new Set((ids || []).map(String));
+  // Suhbat tartibi: list dagi joylashuv (yozilish tartibi).
+  const sources = (list || []).filter(m => wanted.has(String(m.id)));
+  if (sources.length !== wanted.size) return { error: 'not_found' };
+  for (const m of sources) {
+    if (!chatMessageForwardable(m, me.id, centerId, o.nowMs)) {
+      return { error: 'not_found' };
+    }
+  }
+  const timer = Number(o.disappearing) || 0;
+  const baseTime = o.nowMs || Date.now();
+  // Albom guruhlari: bir xil albumId + bir xil suhbat juftligi.
+  const albumGroups = new Map();
+  for (const m of sources) {
+    const meta = chatAlbumMeta(m);
+    if (!meta.albumId) continue;
+    const key = meta.albumId + '|' + chatKey(m.from.role, m.from.id) +
+      '|' + chatKey(m.to.role, m.to.id);
+    if (!albumGroups.has(key)) albumGroups.set(key, []);
+    albumGroups.get(key).push(m);
+  }
+  const albumPlan = new Map(); // source id -> {albumId, albumIndex, albumCount, caption}
+  for (const [key, group] of albumGroups) {
+    const sorted = group.slice().sort((a, b) =>
+      chatAlbumMeta(a).albumIndex - chatAlbumMeta(b).albumIndex);
+    // Caption: tanlanganlar ichidagi birinchi matn; bo'lmasa asl
+    // albomning caption i (tanlanmagan birinchi elementda bo'lishi
+    // mumkin) — Telegramdek caption yo'qolmaydi.
+    let caption = sorted.map(x => String(x.text || '').trim()).filter(Boolean)[0] || '';
+    if (!caption) {
+      const orig = (list || []).filter(x => x && x.from && x.to &&
+        chatAlbumMeta(x).albumId === chatAlbumMeta(sorted[0]).albumId &&
+        chatKey(x.from.role, x.from.id) === chatKey(sorted[0].from.role, sorted[0].from.id) &&
+        chatKey(x.to.role, x.to.id) === chatKey(sorted[0].to.role, sorted[0].to.id))
+        .sort((a, b) => chatAlbumMeta(a).albumIndex - chatAlbumMeta(b).albumIndex);
+      caption = orig.map(x => String(x.text || '').trim()).filter(Boolean)[0] || '';
+    }
+    const newAlbumId = sorted.length > 1
+      ? 'album:' + (o.albumSeed || crypto.randomUUID()) + ':' +
+        crypto.createHash('sha256').update(key).digest('hex').slice(0, 10)
+      : null;
+    sorted.forEach((m, i) => {
+      albumPlan.set(String(m.id), {
+        albumId: newAlbumId, albumIndex: newAlbumId ? i : 0,
+        albumCount: newAlbumId ? sorted.length : 1,
+        caption: i === 0 ? caption : ''
+      });
+    });
+  }
+  const messages = sources.map((m, i) => {
+    const voice = chatVoiceOf(m);
+    const location = chatLocationOf(m);
+    const plan = albumPlan.get(String(m.id));
+    const file = m.file ? { ...m.file } : null; // URL qayta ishlatiladi
+    if (voice && file) file.voice = voice;
+    else if (file && file.voice) delete file.voice;
+    const forwardedFrom = chatForwardedFromMeta(m.forwardedFrom) || {
+      role: m.from.role, id: String(m.from.id),
+      name: String(m.from.name || '').trim() || 'Foydalanuvchi'
+    };
+    return {
+      id: crypto.randomUUID(),
+      centerId: String(centerId),
+      from: { role: me.role, id: String(me.id), name: me.name },
+      to: { role: target.role, id: String(target.id), name: target.name },
+      text: plan ? plan.caption : String(m.text || ''),
+      file,
+      ...(voice ? { voice } : {}),
+      ...(location ? { location } : {}),
+      forwardedFrom,
+      createdAt: new Date(baseTime + i).toISOString(),
+      ...(timer ? { expiresAt: new Date(baseTime + timer * 1000).toISOString() } : {}),
+      ...(o.clientId ? { clientId: o.clientId + ':' + i } : {}),
+      albumId: plan ? plan.albumId : null,
+      albumIndex: plan ? plan.albumIndex : 0,
+      albumCount: plan ? plan.albumCount : 1,
+      asDocument: m.asDocument === true,
+      readBy: [chatKey(me.role, me.id), String(me.id)]
+    };
+  });
+  return { messages };
+}
+app.post('/api/chat/forward', requireConfig, auth, subscriptionGuard, chatLimiter, async (req, res) => {
+  try {
+    const ids = chatForwardIds(req.body);
+    if (!ids) {
+      return res.status(400).json({ success: false, message: 'Forward uchun ko‘pi bilan 40 ta xabar tanlanadi.' });
+    }
+    const role = String((req.body && req.body.toRole) || '');
+    const id = String((req.body && req.body.toId) || '');
+    const ctx = await chatTarget(req, res, role, id);
+    if (!ctx) return;
+    const me = chatMe(ctx.parent);
+    const centerId = String(ctx.parent._adminId || '');
+    const clientId = chatClientId(req.body && req.body.clientId);
+    let result = { error: 'not_found' };
+    let duplicate = false;
+    await saveChatMessages(centerId, (list, state) => {
+      // Retry: shu clientId bilan forward allaqachon ketgan bo'lsa
+      // nusxalar qayta yaratilmaydi, mavjudlari qaytadi.
+      if (clientId) {
+        const existing = list.filter(m => m && m.clientId &&
+          String(m.clientId).indexOf(clientId + ':') === 0 && m.from &&
+          chatKey(m.from.role, m.from.id) === chatKey(me.role, me.id));
+        if (existing.length) {
+          duplicate = true;
+          result = { messages: existing };
+          return false;
+        }
+      }
+      const timer = state.disappearing[chatConvKey(me.role, me.id, role, id)] || 0;
+      result = chatBuildForward(list, ids, me, ctx.contact, centerId,
+        { disappearing: timer, clientId });
+      if (result.error) return false;
+      for (const m of result.messages) list.push(m);
+      return true;
+    });
+    if (result.error) {
+      return res.status(404).json({ success: false, message: 'Xabar topilmadi.' });
+    }
+    // Admin ga bitta bildirishnoma (birinchi xabar; albomda ham
+    // notifyAdminChat faqat birinchi elementni yuboradi).
+    if (!duplicate && result.messages.length) {
+      notifyAdminChat(result.messages[0]).catch(() => {});
+    }
+    return res.status(duplicate ? 200 : 201).json({
+      success: true, messages: result.messages, count: result.messages.length
+    });
+  } catch (e) {
+    console.error('Chat forward:', e.message);
+    res.status(500).json({ success: false, message: 'Xabar forward qilinmadi.' });
   }
 });
 
@@ -1994,3 +2229,11 @@ module.exports.PRESENCE_ONLINE_MS = PRESENCE_ONLINE_MS;
 module.exports.chatClientId = chatClientId;
 module.exports.chatFindByClientId = chatFindByClientId;
 module.exports.CHAT_DEDUP_HEAD_MIN = CHAT_DEDUP_HEAD_MIN;
+module.exports.chatLocationMeta = chatLocationMeta;
+module.exports.chatLocationOf = chatLocationOf;
+module.exports.chatLocationPreview = chatLocationPreview;
+module.exports.chatForwardedFromMeta = chatForwardedFromMeta;
+module.exports.chatForwardIds = chatForwardIds;
+module.exports.chatMessageForwardable = chatMessageForwardable;
+module.exports.chatBuildForward = chatBuildForward;
+module.exports.CHAT_FORWARD_MAX = CHAT_FORWARD_MAX;
