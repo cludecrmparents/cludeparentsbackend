@@ -774,6 +774,145 @@ function chatNormalizeForwarded(m) {
   }
   return m;
 }
+// ===== E2EE (umumiy protokol) =====
+// Ochiq kalitlar: telegramsettings.chat.keys =
+// { 'role:id': { devices: { deviceId: {publicKey, updatedAt} } } }.
+// Maxfiy kalit qurilmadan chiqmaydi; server faqat shifrmatn
+// (message.enc) ko'radi — enc xabarda text doim '', fayl nomi
+// umumiy 'e2ee.bin', forwardedFrom serverda saqlanmaydi.
+const CHAT_E2EE_PREVIEW = '🔒 Shifrlangan xabar';
+const CHAT_E2EE_MAX_DEVICES = 10;
+function chatDeviceIdMeta(v) {
+  const id = typeof v === 'string' ? v.trim() : '';
+  return /^[A-Za-z0-9_-]{8,64}$/.test(id) ? id : null;
+}
+function chatPublicKeyMeta(src) {
+  const v = (src && typeof src === 'object' && !Array.isArray(src)) ? src : null;
+  if (!v || v.kty !== 'EC' || v.crv !== 'P-256') return null;
+  const x = String(v.x || ''), y = String(v.y || '');
+  if (!/^[A-Za-z0-9_-]{40,60}$/.test(x) || !/^[A-Za-z0-9_-]{40,60}$/.test(y)) return null;
+  return { kty: 'EC', crv: 'P-256', x, y };
+}
+function chatB64Meta(v, maxLen) {
+  const str = typeof v === 'string' ? v : '';
+  return (str.length >= 1 && str.length <= maxLen &&
+    /^[A-Za-z0-9+/]+={0,2}$/.test(str)) ? str : null;
+}
+// enc {v:1, alg, eph, iv, ct, wrap:{deviceId:{iv,ct}}, senderDevice}
+// Noto'g'ri shakl null (route 400 qaytaradi).
+function chatSanitizeEnc(src) {
+  const v = (src && typeof src === 'object' && !Array.isArray(src)) ? src : null;
+  if (!v || v.v !== 1) return null;
+  const eph = chatPublicKeyMeta(v.eph);
+  const iv = chatB64Meta(v.iv, 32);
+  const ct = chatB64Meta(v.ct, 40000);
+  if (!eph || !iv || !ct) return null;
+  const rawWrap = (v.wrap && typeof v.wrap === 'object' && !Array.isArray(v.wrap))
+    ? v.wrap : null;
+  if (!rawWrap) return null;
+  const entries = Object.entries(rawWrap);
+  if (entries.length < 1 || entries.length > 30) return null;
+  const wrap = {};
+  for (const [deviceId, w] of entries) {
+    if (!chatDeviceIdMeta(deviceId) || !w || typeof w !== 'object') return null;
+    const wIv = chatB64Meta(w.iv, 32);
+    const wCt = chatB64Meta(w.ct, 200);
+    if (!wIv || !wCt) return null;
+    wrap[deviceId] = { iv: wIv, ct: wCt };
+  }
+  const senderDevice = v.senderDevice == null ? null
+    : chatDeviceIdMeta(v.senderDevice);
+  if (v.senderDevice != null && !senderDevice) return null;
+  return {
+    v: 1,
+    alg: String(v.alg || 'ECDH-P256+HKDF-SHA256+AES-GCM-256').slice(0, 100),
+    eph, iv, ct, wrap, senderDevice
+  };
+}
+function chatIsEnc(m) {
+  return !!(m && m.enc && typeof m.enc === 'object' && m.enc.v === 1);
+}
+// O'qishda enc normallashtiriladi: buzilgan enc tashlanadi,
+// to'g'ri enc da plaintext sizib chiqmasligi uchun text '',
+// forwardedFrom yo'q, fayl nomi/turi umumiy (ovozda audio/*
+// qoladi — UI kerak, baytlar baribir shifrlangan).
+function chatNormalizeEnc(m) {
+  if (m && typeof m === 'object' && m.enc != null) {
+    const enc = chatSanitizeEnc(m.enc);
+    if (!enc) delete m.enc;
+    else {
+      m.enc = enc;
+      m.text = '';
+      delete m.forwardedFrom;
+      if (m.file && typeof m.file === 'object') {
+        const type = String(m.file.type || '').toLowerCase();
+        m.file = { ...m.file, name: 'e2ee.bin',
+          type: type.startsWith('audio/') ? type : 'application/octet-stream' };
+      }
+    }
+  }
+  return m;
+}
+// Saqlangan kalitlar xaritasi (buzilgan yozuvlar tashlanadi).
+function chatKeysMap(chat) {
+  const raw = chat && typeof chat === 'object' ? chat.keys : null;
+  const out = {};
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [key, entry] of Object.entries(raw)) {
+      const m = String(key).match(/^(admin|teacher|student|parent):(.+)$/);
+      if (!m || !entry || typeof entry !== 'object') continue;
+      const devices = {};
+      const rawDevices = (entry.devices && typeof entry.devices === 'object' &&
+        !Array.isArray(entry.devices)) ? entry.devices : {};
+      for (const [deviceId, d] of Object.entries(rawDevices)) {
+        if (!chatDeviceIdMeta(deviceId) || !d || typeof d !== 'object') continue;
+        const publicKey = chatPublicKeyMeta(d.publicKey);
+        if (!publicKey) continue;
+        devices[deviceId] = {
+          publicKey,
+          updatedAt: String(d.updatedAt || '') || new Date(0).toISOString()
+        };
+      }
+      if (Object.keys(devices).length) out[key] = { devices };
+    }
+  }
+  return out;
+}
+// Kalitni o'z role:id ostiga yozadi; qurilmalar cap 10 —
+// eng eskisi (updatedAt bo'yicha) chiqadi. keys xaritasi qaytadi.
+function chatRegisterKey(keys, role, id, deviceId, publicKey, nowIso) {
+  const out = chatKeysMap({ keys });
+  const key = chatKey(role, id);
+  const devices = (out[key] && out[key].devices) || {};
+  devices[deviceId] = { publicKey, updatedAt: nowIso || new Date().toISOString() };
+  const sorted = Object.entries(devices)
+    .sort((a, b) => String(a[1].updatedAt).localeCompare(String(b[1].updatedAt)));
+  while (sorted.length > CHAT_E2EE_MAX_DEVICES) sorted.shift();
+  out[key] = { devices: Object.fromEntries(sorted) };
+  return out;
+}
+// Faqat ruxsat etilgan (o'z markazi kontaktlari + o'zi) targetlar
+// kaliti qaytadi; begona target bo'sh ro'yxat oladi.
+function chatKeysForTargets(keys, targets, allowedKeys) {
+  const map = chatKeysMap({ keys });
+  const allowed = allowedKeys instanceof Set ? allowedKeys : new Set(allowedKeys || []);
+  const out = {};
+  for (const t of (targets || []).slice(0, 50)) {
+    if (!t || !CHAT_ROLES.includes(String(t.role || '')) || !String(t.id || '')) continue;
+    const key = chatKey(t.role, t.id);
+    if (!allowed.has(key) || !map[key]) { out[key] = []; continue; }
+    out[key] = Object.entries(map[key].devices)
+      .map(([deviceId, d]) => ({ deviceId, publicKey: d.publicKey }));
+  }
+  return out;
+}
+// Push/preview matni: enc xabarda hech qachon plaintext/fayl nomi.
+function chatNotifyBody(message) {
+  if (chatIsEnc(message)) {
+    return chatVoiceOf(message) ? '🎤 Ovozli xabar' : 'Yangi xabar';
+  }
+  return null;
+}
 // Yo'qoladigan xabarlar (umumiy protokol): taymer markaz
 // telegramsettings.chat.disappearing = {convKey: seconds},
 // convKey = [chatKey(from), chatKey(to)].sort().join('|')
@@ -825,7 +964,7 @@ function chatRawMessagesOf(center) {
   const chat = settingsOf(center).chat;
   const list = chat && Array.isArray(chat.messages) ? chat.messages : [];
   return list.filter(m => m && typeof m === 'object' && m.id && m.from && m.to)
-    .slice(-1000).map(m => chatNormalizeForwarded(chatNormalizeLocation(chatNormalizeVoice(chatNormalizeAlbum(m)))));
+    .slice(-1000).map(m => chatNormalizeForwarded(chatNormalizeLocation(chatNormalizeVoice(chatNormalizeAlbum(chatNormalizeEnc(m))))));
 }
 // O'qishda muddati o'tganlar ko'rinmaydi; yozuv yo'lida
 // (saveChatMessages) ular JSON dan ham butunlay tozalanadi.
@@ -884,7 +1023,7 @@ async function saveChatMessages(centerId, mutate) {
       return { messages, changed: false, disappearing: state.disappearing };
     }
     const next = messages.slice(-1000);
-    const chat = { ...oldChat, messages: next, disappearing: chatDisappearingMap(state) };
+    const chat = { ...oldChat, messages: next, disappearing: chatDisappearingMap(state), keys: chatKeysMap(oldChat) };
     const { error } = await supabase.from('admincustomers')
       .update({ telegramsettings: { ...settings, chat }, updatedat: new Date().toISOString() })
       .eq('id', String(centerId));
@@ -954,7 +1093,7 @@ function chatAlbumPreviewInfo(messages, msg) {
     chatKey(x.from.role, x.from.id) === fromKey &&
     chatKey(x.to.role, x.to.id) === toKey)
     .sort((a, b) => chatAlbumMeta(a).albumIndex - chatAlbumMeta(b).albumIndex);
-  const caption = group.map(x => String(x.text || '').trim()).filter(Boolean)[0] || '';
+  const caption = group.map(x => chatIsEnc(x) ? '' : String(x.text || '').trim()).filter(Boolean)[0] || '';
   if (caption) return { caption, text: caption };
   const kinds = group.map(x => {
     if (!x.file || x.asDocument === true) return 'fayl';
@@ -995,17 +1134,27 @@ function chatContactStats(contacts, messages, me, disappearing) {
         messages.filter(x => !chatDeletedFor(x, me.role, me.id)), m) : null;
       const albumText = albumInfo ? albumInfo.text : null;
       c.lastAt = m.createdAt || null;
+      const enc = chatIsEnc(m);
       const voiceText = chatVoicePreview(m);
       const norm = chatNormalizeVoice({ ...m, file: m.file ? { ...m.file } : null });
       c.lastText = chatIsSystem(m) ? chatSystemText(m)
+        : enc ? CHAT_E2EE_PREVIEW
         : albumText || voiceText || m.text || chatLocationPreview(m) ||
           (m.file ? (m.file.name || 'Fayl') : '');
       c.lastMessage = {
-        text: albumInfo ? albumInfo.caption : (m.text || ''),
-        file: norm.file || null, createdAt: m.createdAt || null,
+        text: enc ? '' : (albumInfo ? albumInfo.caption : (m.text || '')),
+        // enc: fayl nomi/url previewga chiqmaydi, faqat umumiy shakl
+        file: enc
+          ? (norm.file ? { name: 'e2ee.bin',
+              type: String(norm.file.type || '').startsWith('audio/')
+                ? norm.file.type : 'application/octet-stream',
+              size: norm.file.size || 0 } : null)
+          : (norm.file || null),
+        createdAt: m.createdAt || null,
         voice: norm.voice || null,
-        location: chatLocationOf(m),
-        forwardedFrom: chatForwardedFromMeta(m.forwardedFrom),
+        location: enc ? null : chatLocationOf(m),
+        forwardedFrom: enc ? null : chatForwardedFromMeta(m.forwardedFrom),
+        e2ee: enc,
         type: m.type || null, system: m.system || null,
         editedAt: m.editedAt || null, expiresAt: m.expiresAt || null,
         fromMe: fromKey === myKey, ...meta
@@ -1106,7 +1255,7 @@ function chatFixAlbumsAfterDelete(universe, removed, parentId, centerId, forBoth
     let rest = siblings.filter(x => !gone.has(String(x.id)));
     if (!forBoth) rest = rest.filter(x => !chatDeletedFor(x, 'parent', parentId));
     if (!rest.length) continue;
-    const caption = siblings.map(x => String(x.text || ''))
+    const caption = siblings.map(x => chatIsEnc(x) ? '' : String(x.text || ''))
       .find(t => t.trim());
     if (caption && !rest.some(x => String(x.text || '').trim())) {
       rest[0].text = caption;
@@ -1162,7 +1311,7 @@ function chatApplyDelete(list, ids, parentId, centerId, forBoth) {
 // bilan rad etiladi, matni o'zgarmaydi. Bo'sh matn ham rad.
 // Qaytaradi: {message} yoki {error:'not_found'|'empty'|'not_text'}
 // — begona xabar not_found (mavjudligi oshkor bo'lmaydi).
-function chatApplyEdit(list, messageId, parentId, centerId, rawText, nowIso) {
+function chatApplyEdit(list, messageId, parentId, centerId, rawText, nowIso, rawEnc) {
   const msg = (list || []).find(m => String(m.id) === String(messageId || ''));
   if (!msg || chatIsSystem(msg) || !msg.from ||
       chatKey(msg.from.role, msg.from.id) !== chatKey('parent', parentId) ||
@@ -1170,10 +1319,23 @@ function chatApplyEdit(list, messageId, parentId, centerId, rawText, nowIso) {
     return { error: 'not_found' };
   }
   if (msg.file || chatVoiceOf(msg) || chatLocationOf(msg) ||
-      chatForwardedFromMeta(msg.forwardedFrom) ||
+      (!chatIsEnc(msg) && chatForwardedFromMeta(msg.forwardedFrom)) ||
       (typeof msg.albumId === 'string' && msg.albumId.trim())) {
     return { error: 'not_text' };
   }
+  // E2EE tahrir: yangi matn enc ichida, serverda text '' qoladi.
+  // Eski plaintext xabar ham enc bilan tahrirlanishi mumkin.
+  if (rawEnc != null) {
+    const enc = chatSanitizeEnc(rawEnc);
+    if (!enc) return { error: 'bad_enc' };
+    msg.enc = enc;
+    msg.text = '';
+    delete msg.forwardedFrom;
+    msg.editedAt = nowIso || new Date().toISOString();
+    return { message: chatNormalizeVoice(msg) };
+  }
+  // enc xabar plaintext bilan tahrirlanmaydi (sizib chiqmasin).
+  if (chatIsEnc(msg)) return { error: 'bad_enc' };
   const text = String(rawText == null ? '' : rawText).trim().slice(0, 4000);
   if (!text) return { error: 'empty' };
   msg.text = text;
@@ -1418,7 +1580,8 @@ async function notifyAdminChat(message) {
         : file && String(file.type || '').startsWith('video/') ? 'video'
         : file && String(file.type || '').startsWith('image/') ? 'rasm' : 'fayl') + ' yubordi'
       : null;
-    const body = chatVoicePreview(message) || String(message.text || '').trim() ||
+    const body = chatNotifyBody(message) ||
+      chatVoicePreview(message) || String(message.text || '').trim() ||
       chatLocationPreview(message) || albumBody || (file
       ? (!meta.asDocument && String(file.type || '').startsWith('image/') ? 'Rasm yubordi'
         : !meta.asDocument && String(file.type || '').startsWith('video/') ? 'Video yubordi'
@@ -1455,17 +1618,23 @@ const chatLimiter = rateLimit({ windowMs: 60 * 1000, max: 120, standardHeaders: 
 // mavjud xabar qaytadi (yangi yozuv yo'q), yo'qoladigan taymer
 // expiresAt qo'yadi. Admin bildirishnomasi kutilmaydi
 // (fire-and-forget) — push yozuvi xabar javobini sekinlashtirmaydi.
-async function createChatMessage(ctx, { role, id, text, file, voice, albumSource, clientId, location, forwardedFrom }) {
+async function createChatMessage(ctx, { role, id, text, file, voice, albumSource, clientId, location, forwardedFrom, enc }) {
   const me = chatMe(ctx.parent);
   const message = {
     id: crypto.randomUUID(),
     centerId: String(ctx.parent._adminId || ''),
     from: me,
     to: { role, id: String(id), name: ctx.contact.name },
-    text, file, createdAt: new Date().toISOString(),
+    // enc bo'lsa plaintext serverga tushmaydi: text '', fayl umumiy,
+    // forwardedFrom faqat payload ichida (serverda saqlanmaydi).
+    text: enc ? '' : text,
+    file: enc && file ? { ...file, name: 'e2ee.bin',
+      type: voice ? file.type : 'application/octet-stream' } : file,
+    createdAt: new Date().toISOString(),
+    ...(enc ? { enc } : {}),
     ...(voice ? { voice } : {}),
-    ...(location ? { location } : {}),
-    ...(forwardedFrom ? { forwardedFrom } : {}),
+    ...(location && !enc ? { location } : {}),
+    ...(forwardedFrom && !enc ? { forwardedFrom } : {}),
     ...(clientId ? { clientId } : {}),
     // Albom/hujjat maydonlari sanitizatsiya bilan saqlanadi va
     // javobda ham, pollda ham aynan shu ko'rinishda qaytadi.
@@ -1492,6 +1661,65 @@ async function createChatMessage(ctx, { role, id, text, file, voice, albumSource
   return { message, duplicate: false, disappearing };
 }
 
+// E2EE ochiq kalitlar: POST /api/chat/keys {deviceId, publicKey}
+// — o'z role:id (parent:<id>) ostiga yoziladi, cap 10 qurilma.
+// POST /api/chat/keys/list {targets:[{role,id}]} — faqat o'z
+// markazi kontaktlari + o'zi; begona target bo'sh qaytadi.
+app.post('/api/chat/keys', requireConfig, auth, subscriptionGuard, chatLimiter, async (req, res) => {
+  try {
+    const deviceId = chatDeviceIdMeta(req.body && req.body.deviceId);
+    const publicKey = chatPublicKeyMeta(req.body && req.body.publicKey);
+    if (!deviceId || !publicKey) {
+      return res.status(400).json({ success: false, message: 'Kalit noto‘g‘ri.' });
+    }
+    const parent = await currentParent(req, res);
+    if (!parent) return;
+    const centerId = String(parent._adminId || '');
+    await chatWrite(centerId, async () => {
+      const fresh = await one('admincustomers', centerId);
+      if (!fresh) throw new Error('Markaz topilmadi.');
+      const settings = settingsOf(fresh);
+      const oldChat = (settings.chat && typeof settings.chat === 'object' &&
+        !Array.isArray(settings.chat)) ? settings.chat : {};
+      const keys = chatRegisterKey(oldChat.keys, 'parent', parent.id, deviceId, publicKey);
+      const { error } = await supabase.from('admincustomers')
+        .update({ telegramsettings: { ...settings, chat: { ...oldChat, keys } },
+          updatedat: new Date().toISOString() })
+        .eq('id', centerId);
+      if (error) throw new Error(error.message);
+    });
+    return res.json({ success: true, me: { role: 'parent', id: String(parent.id) } });
+  } catch (e) {
+    console.error('Chat keys:', e.message);
+    res.status(500).json({ success: false, message: 'Kalit saqlanmadi.' });
+  }
+});
+app.post('/api/chat/keys/list', requireConfig, auth, subscriptionGuard, chatLimiter, async (req, res) => {
+  try {
+    const targets = req.body && req.body.targets;
+    if (!Array.isArray(targets) || targets.length > 50) {
+      return res.status(400).json({ success: false, message: 'Targetlar noto‘g‘ri.' });
+    }
+    const parent = await currentParent(req, res);
+    if (!parent) return;
+    const data = await chatContactsData(parent);
+    if (!data) return res.status(404).json({ success: false, message: 'Markaz topilmadi.' });
+    const allowed = new Set(data.contacts.map(c => chatKey(c.role, c.id)));
+    allowed.add(chatKey('parent', parent.id));
+    const keys = chatKeysForTargets(
+      settingsOf(data.center).chat && settingsOf(data.center).chat.keys,
+      targets, allowed);
+    return res.json({
+      success: true,
+      me: { role: 'parent', id: String(parent.id) },
+      keys
+    });
+  } catch (e) {
+    console.error('Chat keys list:', e.message);
+    res.status(500).json({ success: false, message: 'Kalitlar yuklanmadi.' });
+  }
+});
+
 app.post('/api/chat/messages', requireConfig, auth, subscriptionGuard, chatLimiter, async (req, res) => {
   try {
     const role = String((req.body && req.body.toRole) || '');
@@ -1508,7 +1736,12 @@ app.post('/api/chat/messages', requireConfig, auth, subscriptionGuard, chatLimit
       return res.status(400).json({ success: false, message: 'Joylashuv yuborish o‘chirilgan.' });
     }
     const location = null;
-    if (!text && !file) return res.status(400).json({ success: false, message: 'Xabar bo‘sh.' });
+    let enc = null;
+    if (req.body && req.body.enc != null) {
+      enc = chatSanitizeEnc(req.body.enc);
+      if (!enc) return res.status(400).json({ success: false, message: 'Shifrlangan xabar noto‘g‘ri.' });
+    }
+    if (!enc && !text && !file) return res.status(400).json({ success: false, message: 'Xabar bo‘sh.' });
     // Ovozli xabar: voice message.voice da ham, file.voice da ham
     // kelishi mumkin (kanonik protokol) — ikkalasi ham qabul
     // qilinadi, saqlashda ikkala joyga ham yoziladi.
@@ -1525,7 +1758,7 @@ app.post('/api/chat/messages', requireConfig, auth, subscriptionGuard, chatLimit
     const ctx = await chatTarget(req, res, role, id);
     if (!ctx) return;
     const created = await createChatMessage(ctx, {
-      role, id, text: location ? '' : text, file, voice, location,
+      role, id, text: location ? '' : text, file, voice, location, enc,
       albumSource: req.body,
       clientId: chatClientId(req.body && req.body.clientId)
     });
@@ -1553,11 +1786,14 @@ async function chatEditHandler(req, res) {
     let result = { error: 'not_found' };
     await saveChatMessages(centerId, (list) => {
       result = chatApplyEdit(list, messageId, parent.id, centerId,
-        req.body && req.body.text);
+        req.body && req.body.text, null, req.body && req.body.enc);
       return !result.error;
     });
     if (result.error === 'empty') {
       return res.status(400).json({ success: false, message: 'Xabar bo‘sh bo‘lishi mumkin emas.' });
+    }
+    if (result.error === 'bad_enc') {
+      return res.status(400).json({ success: false, message: 'Shifrlangan xabar noto‘g‘ri.' });
     }
     if (result.error === 'not_text') {
       return res.status(400).json({ success: false, message: 'Faqat matnli xabar tahrirlanadi.' });
@@ -1665,6 +1901,9 @@ function chatBuildForward(list, ids, me, target, centerId, opts) {
       return { error: 'not_found' };
     }
   }
+  // enc xabarni server nusxalamaydi: frontend ochib, yangi
+  // qabul qiluvchiga qayta shifrlab yuboradi.
+  if (sources.some(m => chatIsEnc(m))) return { error: 'e2ee' };
   const timer = Number(o.disappearing) || 0;
   const baseTime = o.nowMs || Date.now();
   // Albom guruhlari: bir xil albumId + bir xil suhbat juftligi.
@@ -1773,6 +2012,10 @@ app.post('/api/chat/forward', requireConfig, auth, subscriptionGuard, chatLimite
       for (const m of result.messages) list.push(m);
       return true;
     });
+    if (result.error === 'e2ee') {
+      return res.status(400).json({ success: false, code: 'E2EE_CLIENT_FORWARD',
+        message: 'Shifrlangan xabar qurilmada qayta shifrlab yuboriladi.' });
+    }
     if (result.error) {
       return res.status(404).json({ success: false, message: 'Xabar topilmadi.' });
     }
@@ -2010,6 +2253,17 @@ app.post('/api/chat/send-file', requireConfig, auth, subscriptionGuard, chatLimi
       const id = String(body.toId || '');
       const text = String(body.text || '').trim().slice(0, 4000);
       const clientId = chatClientId(body.clientId);
+      let enc = null;
+      if (body.enc != null && body.enc !== '') {
+        let rawEnc = body.enc;
+        if (typeof rawEnc === 'string') {
+          try { rawEnc = JSON.parse(rawEnc); } catch { rawEnc = null; }
+        }
+        enc = chatSanitizeEnc(rawEnc);
+        if (!enc) {
+          return res.status(400).json({ success: false, message: 'Shifrlangan xabar noto‘g‘ri.' });
+        }
+      }
       // Ovoz meta yuklashdan oldin tekshiriladi (noto'g'ri bo'lsa
       // R2 ga ortiqcha obyekt tushmaydi).
       let voice = null;
@@ -2041,7 +2295,7 @@ app.post('/api/chat/send-file', requireConfig, auth, subscriptionGuard, chatLimi
         req.file.originalname, req.file.mimetype, asDocument);
       if (voice) file.voice = voice;
       const created = await createChatMessage(ctx, {
-        role, id, text, file, voice, clientId,
+        role, id, text, file, voice, clientId, enc,
         albumSource: {
           albumId: typeof body.albumId === 'string' ? body.albumId : null,
           albumIndex: Number(body.albumIndex),
@@ -2338,3 +2592,14 @@ module.exports.chatForwardIds = chatForwardIds;
 module.exports.chatMessageForwardable = chatMessageForwardable;
 module.exports.chatBuildForward = chatBuildForward;
 module.exports.CHAT_FORWARD_MAX = CHAT_FORWARD_MAX;
+module.exports.chatSanitizeEnc = chatSanitizeEnc;
+module.exports.chatIsEnc = chatIsEnc;
+module.exports.chatNormalizeEnc = chatNormalizeEnc;
+module.exports.chatDeviceIdMeta = chatDeviceIdMeta;
+module.exports.chatPublicKeyMeta = chatPublicKeyMeta;
+module.exports.chatKeysMap = chatKeysMap;
+module.exports.chatRegisterKey = chatRegisterKey;
+module.exports.chatKeysForTargets = chatKeysForTargets;
+module.exports.chatNotifyBody = chatNotifyBody;
+module.exports.CHAT_E2EE_PREVIEW = CHAT_E2EE_PREVIEW;
+module.exports.CHAT_E2EE_MAX_DEVICES = CHAT_E2EE_MAX_DEVICES;
