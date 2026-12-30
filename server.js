@@ -124,8 +124,12 @@ function subscriptionBlock(center, now) {
   const endRaw = sub.endDate || sub.enddate || null;
   const end = endRaw ? new Date(endRaw) : null;
   const expired = !!(end && !isNaN(end) && end < (now || new Date()));
-  const noSub = !sub.type || sub.type === 'none';
-  if (!expired && !noSub) return null;
+  // Bloklangan markaz (Admin Main ban: status='blocked', obuna
+  // status='inactive', endDate kelajakda) ham kirmaydi — faqat
+  // muddatga qaralsa ban chetlab o'tilardi.
+  const banned = center.status === 'blocked';
+  const noSub = !sub.type || sub.type === 'none' || sub.status !== 'active';
+  if (!expired && !noSub && !banned) return null;
   return {
     code: expired ? 'subscription_expired' : 'no_subscription',
     endDate: expired ? endRaw : null,
@@ -607,6 +611,8 @@ app.post('/api/parent/login', requireConfig, loginLimiter, async (req, res) => {
     const password = String(req.body?.password || '');
     if (phone.length < 9) return res.status(400).json({ success: false, message: 'Telefon raqam to‘liq kiritilmagan.' });
     if (!password) return res.status(400).json({ success: false, message: 'Parol majburiy.' });
+    // Uzun parol bcrypt solishtirishni sekinlashtirib DoS qilmasin.
+    if (password.length > 128) return res.status(401).json({ success: false, message: 'Telefon raqam yoki parol noto‘g‘ri.' });
     // CRM "Ota-ona" panelida yaratilgan ota-ona: telefon + parol,
     // biriktirilgan insonlarning dashboardlari qaytadi.
     const parent = await findParentLogin(phone, password);
@@ -1198,6 +1204,20 @@ async function currentParent(req, res) {
   }
   return parent;
 }
+// Upload route'lari uchun: multer 50 MB ni xotiraga olishidan
+// OLDIN ota-ona mavjudligi/pv tekshiriladi (o'chirilgan yoki
+// paroli o'zgargan sessiya fayl buferlab serverni band qilmasin).
+async function requireCurrentParent(req, res, next) {
+  try {
+    const parent = await currentParent(req, res);
+    if (!parent) return;
+    req.currentParent = parent;
+    next();
+  } catch (e) {
+    console.error('Parent tekshiruvi:', e.message);
+    res.status(500).json({ success: false, message: 'Server xatosi. Keyinroq qayta urining.' });
+  }
+}
 async function chatContactsData(parent) {
   const adminId = String(parent._adminId || '');
   const [center, teachers, students] = await Promise.all([
@@ -1754,6 +1774,9 @@ async function notifyAdminChat(message) {
 }
 
 const chatLimiter = rateLimit({ windowMs: 60 * 1000, max: 120, standardHeaders: true, legacyHeaders: false,
+  message: { success: false, message: 'Juda tez yuboryapsiz. Biroz kuting.' } });
+// Fayl yuklash alohida qattiqroq: har so'rov 50 MB gacha xotira oladi.
+const chatUploadLimiter = rateLimit({ windowMs: 60 * 1000, max: 30, standardHeaders: true, legacyHeaders: false,
   message: { success: false, message: 'Juda tez yuboryapsiz. Biroz kuting.' } });
 
 // Xabar yaratishning umumiy yo'li (POST /messages ham, bir so'rovli
@@ -2403,15 +2426,14 @@ async function storeChatUpload(buffer, origName, rawType, asDocument) {
     isMedia ? null : chatFileDisposition(name));
   return { url, name, type: storedType, size: buffer.length };
 }
-app.post('/api/chat/upload', requireConfig, auth, subscriptionGuard, chatLimiter, (req, res) => {
+app.post('/api/chat/upload', requireConfig, auth, subscriptionGuard, chatUploadLimiter, requireCurrentParent, (req, res) => {
   uploadChatFile.single('file')(req, res, async (err) => {
     try {
       if (err) {
         return res.status(400).json({ success: false, message: err.code === 'LIMIT_FILE_SIZE'
           ? CHAT_FILE_TOO_BIG : 'Fayl yuklanmadi.' });
       }
-      const parent = await currentParent(req, res);
-      if (!parent) return;
+      const parent = req.currentParent;
       if (!r2Configured()) return res.status(503).json({ success: false, message: 'R2 ulanmagan!' });
       if (!req.file || !req.file.buffer.length) return res.status(400).json({ success: false, message: 'Fayl tanlanmadi!' });
       const asDocument = req.body && (req.body.asDocument === '1' || req.body.asDocument === 'true');
@@ -2433,15 +2455,14 @@ app.post('/api/chat/upload', requireConfig, auth, subscriptionGuard, chatLimiter
 // bitta. 8 MB dan katta fayl chunk yo'lida qoladi. clientId
 // takror bo'lsa fayl qayta yuklanmaydi, mavjud xabar qaytadi.
 // Javob: {success, message, disappearing}.
-app.post('/api/chat/send-file', requireConfig, auth, subscriptionGuard, chatLimiter, (req, res) => {
+app.post('/api/chat/send-file', requireConfig, auth, subscriptionGuard, chatUploadLimiter, requireCurrentParent, (req, res) => {
   uploadChatFile.single('file')(req, res, async (err) => {
     try {
       if (err) {
         return res.status(400).json({ success: false, message: err.code === 'LIMIT_FILE_SIZE'
           ? CHAT_FILE_TOO_BIG : 'Fayl yuklanmadi.' });
       }
-      const parent = await currentParent(req, res);
-      if (!parent) return;
+      const parent = req.currentParent;
       if (!r2Configured()) return res.status(503).json({ success: false, message: 'R2 ulanmagan!' });
       if (!req.file || !req.file.buffer.length) {
         return res.status(400).json({ success: false, message: 'Fayl tanlanmadi!' });
@@ -2529,11 +2550,19 @@ function chatChunkSweep(nowMs) {
 }
 // Bo'lakni sessiyaga qo'shadi (sof mantiq, test qilinadi).
 // Qaytaradi: {error} yoki {complete, received, total, buffer?}
+const CHAT_CHUNK_MAX_SESSIONS_PER_PARENT = 3;
+const CHAT_CHUNK_MAX_TOTAL_BYTES = 200 * 1024 * 1024;
 function chatChunkAdd(sessions, key, meta, index, buffer, nowMs) {
   const now = nowMs || Date.now();
   let sess = sessions.get(key);
   if (!sess) {
     if (sessions.size >= 40) return { error: 'busy' };
+    // Bitta ota-ona barcha sessiyalarni egallab xotirani
+    // to'ldirmasin: kalit 'parentId:uploadId' shaklida.
+    const owner = String(key).split(':')[0] + ':';
+    let own = 0;
+    for (const k of sessions.keys()) if (String(k).startsWith(owner)) own++;
+    if (own >= CHAT_CHUNK_MAX_SESSIONS_PER_PARENT) return { error: 'busy' };
     sess = {
       total: meta.total, name: meta.name, type: meta.type,
       asDocument: meta.asDocument === true,
@@ -2548,6 +2577,10 @@ function chatChunkAdd(sessions, key, meta, index, buffer, nowMs) {
     sessions.delete(key);
     return { error: 'too_big' };
   }
+  // Barcha sessiyalar jami xotirasi ham cheklangan (OOM himoyasi).
+  let totalBytes = nextBytes;
+  for (const [k, s] of sessions) if (k !== key) totalBytes += s.bytes || 0;
+  if (totalBytes > CHAT_CHUNK_MAX_TOTAL_BYTES) return { error: 'busy' };
   sess.chunks.set(index, buffer);
   sess.bytes = nextBytes;
   sess.updatedAt = now;
@@ -2570,15 +2603,14 @@ function chatChunkAdd(sessions, key, meta, index, buffer, nowMs) {
 const chatChunkLimiter = rateLimit({ windowMs: 60 * 1000, max: 600, standardHeaders: true, legacyHeaders: false,
   message: { success: false, message: 'Juda tez yuboryapsiz. Biroz kuting.' } });
 const uploadChatChunk = multer({ storage: multer.memoryStorage(), limits: { fileSize: CHAT_CHUNK_MAX } });
-app.post('/api/chat/upload-chunk', requireConfig, auth, subscriptionGuard, chatChunkLimiter, (req, res) => {
+app.post('/api/chat/upload-chunk', requireConfig, auth, subscriptionGuard, chatChunkLimiter, requireCurrentParent, (req, res) => {
   uploadChatChunk.single('chunk')(req, res, async (err) => {
     try {
       if (err) {
         return res.status(400).json({ success: false, message: err.code === 'LIMIT_FILE_SIZE'
           ? CHAT_FILE_TOO_BIG : 'Fayl yuklanmadi.' });
       }
-      const parent = await currentParent(req, res);
-      if (!parent) return;
+      const parent = req.currentParent;
       if (!r2Configured()) return res.status(503).json({ success: false, message: 'R2 ulanmagan!' });
       const body = req.body || {};
       const uploadId = String(body.uploadId || '');

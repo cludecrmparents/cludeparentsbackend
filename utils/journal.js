@@ -146,7 +146,7 @@ function entryOut(entry, group, members, teacherName) {
     teacherName: teacherName || '',
     date: String(entry.date || '').slice(0, 10),
     homework: hw && (hw.text || hw.link)
-      ? { text: String(hw.text || ''), link: String(hw.link || ''), deadline: hw.deadline ? String(hw.deadline).slice(0, 10) : null }
+      ? { text: String(hw.text || ''), link: cleanLink(hw.link) || '', deadline: hw.deadline ? String(hw.deadline).slice(0, 10) : null }
       : null,
     // Savolli uy vazifasi bog'lanishi (telegramsettings.homework).
     homeworkAssignmentId: entry.homeworkAssignmentId ? String(entry.homeworkAssignmentId) : null,
@@ -202,7 +202,7 @@ function studentJournalView(entries, studentId, groupIds, groupById, today) {
         subject: g ? (g.subject || '') : '',
         date: String(e.date || '').slice(0, 10),
         text: String(hw.text || ''),
-        link: String(hw.link || ''),
+        link: cleanLink(hw.link) || '',
         deadline,
         done,
         notDone: !!(mark && mark.hwDone === false),
