@@ -207,6 +207,51 @@ function studentExams(center, studentId, groups) {
     .sort((a, b) => String(b.date).localeCompare(String(a.date)));
 }
 
+// Market xaridlari va Tanga tarixi ham markaz qatoridagi
+// telegramsettings JSON da (marketPurchases / coinHistory, CRM yozadi).
+// Ota-onaga faqat o'z farzandiniki chiqadi — boshqa o'quvchi yozuvlari
+// javobga umuman kirmaydi. settingsOf pastda e'lon qilingan, lekin
+// function declaration hoisting bilan bu yerda ham ishlaydi va u
+// sof parse (hech narsani o'zgartirmaydi).
+const coinNum = v => { const n = Number(v); return Number.isFinite(n) ? Math.round(n) : null; };
+const coinDate = v => { const t = Date.parse(v || ''); return Number.isNaN(t) ? 0 : t; };
+function studentMarketPurchases(center, studentId) {
+  const list = settingsOf(center).marketPurchases;
+  const sid = String(studentId);
+  return (Array.isArray(list) ? list : [])
+    .filter(p => p && typeof p === 'object' && String(p.studentId || '') === sid)
+    .map(p => {
+      const price = money(p.price);
+      const quantity = Math.max(1, coinNum(p.quantity) || 1);
+      const total = coinNum(p.total);
+      const image = typeof p.image === 'string' && /^(https?:\/\/|data:(image|video)\/)/i.test(p.image.trim())
+        ? p.image.trim() : null;
+      return {
+        id: String(p.id || ''), productName: String(p.productName || ''), image,
+        price, quantity, total: total !== null && total >= 0 ? total : price * quantity,
+        balanceAfter: coinNum(p.balanceAfter) !== null ? Math.max(0, coinNum(p.balanceAfter)) : null,
+        createdAt: p.createdAt ? String(p.createdAt) : null
+      };
+    })
+    .sort((a, b) => coinDate(b.createdAt) - coinDate(a.createdAt))
+    .slice(0, 200);
+}
+function studentCoinHistory(center, studentId) {
+  const list = settingsOf(center).coinHistory;
+  const sid = String(studentId);
+  return (Array.isArray(list) ? list : [])
+    .filter(h => h && typeof h === 'object' && String(h.studentId || '') === sid && coinNum(h.amount) !== null)
+    .map(h => ({
+      id: String(h.id || ''), amount: coinNum(h.amount),
+      balance: coinNum(h.balance) !== null ? Math.max(0, coinNum(h.balance)) : null,
+      reason: String(h.reason || ''), teacherName: String(h.teacherName || ''),
+      source: String(h.source || (h.purchaseId ? 'market' : '')),
+      createdAt: h.createdAt ? String(h.createdAt) : null
+    }))
+    .sort((a, b) => coinDate(b.createdAt) - coinDate(a.createdAt))
+    .slice(0, 200);
+}
+
 async function childDashboard(student) {
   const sid = idOf(student), adminId = adminOf(student);
   const [teacher, center, allGroups, payments, attendances, debts] = await Promise.all([
@@ -297,6 +342,10 @@ async function childDashboard(student) {
       }))
     },
     exams,
+    // Tanga balansi students.totalxp da; xarid/tarix faqat shu farzandniki.
+    coinBalance: money(pick(student, 'totalxp', 'totalXp', 'coin', 'tanga')),
+    marketPurchases: studentMarketPurchases(center, sid),
+    coinHistory: studentCoinHistory(center, sid),
     paymentReminder,
     notifications: parentNotifs
   };
@@ -2183,6 +2232,8 @@ module.exports.normSchedule = normSchedule;
 module.exports.parentsOfCenter = parentsOfCenter;
 module.exports.subscriptionBlock = subscriptionBlock;
 module.exports.studentExams = studentExams;
+module.exports.studentMarketPurchases = studentMarketPurchases;
+module.exports.studentCoinHistory = studentCoinHistory;
 module.exports.dedupeLessons = dedupeLessons;
 module.exports.chatMessagesOf = chatMessagesOf;
 module.exports.chatContactStats = chatContactStats;
