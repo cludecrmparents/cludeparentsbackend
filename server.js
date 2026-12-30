@@ -688,6 +688,9 @@ function chatLocationMeta(src) {
   if (label) out.label = label;
   return out;
 }
+function chatNewLocationRejected(body) {
+  return !!(body && typeof body === 'object' && body.location != null);
+}
 function chatLocationOf(m) {
   return (m && typeof m === 'object') ? chatLocationMeta(m.location) : null;
 }
@@ -1402,15 +1405,13 @@ app.post('/api/chat/messages', requireConfig, auth, subscriptionGuard, chatLimit
     }
     const file = chatValidateFile(req.body && req.body.file);
     if (file === undefined) return res.status(400).json({ success: false, message: 'Fayl noto‘g‘ri.' });
-    // Joylashuv alohida xabar: matn/fayl bilan aralashmaydi.
-    let location = null;
-    if (req.body && req.body.location != null) {
-      location = chatLocationMeta(req.body.location);
-      if (!location || file) {
-        return res.status(400).json({ success: false, message: 'Joylashuv noto‘g‘ri.' });
-      }
+    // Yangi joylashuv yuborish o'chirilgan (2026-12-30): eski
+    // joylashuv xabarlari o'qiladi/forward qilinadi, yangisi rad.
+    if (chatNewLocationRejected(req.body)) {
+      return res.status(400).json({ success: false, message: 'Joylashuv yuborish o‘chirilgan.' });
     }
-    if (!text && !file && !location) return res.status(400).json({ success: false, message: 'Xabar bo‘sh.' });
+    const location = null;
+    if (!text && !file) return res.status(400).json({ success: false, message: 'Xabar bo‘sh.' });
     // Ovozli xabar: voice message.voice da ham, file.voice da ham
     // kelishi mumkin (kanonik protokol) — ikkalasi ham qabul
     // qilinadi, saqlashda ikkala joyga ham yoziladi.
@@ -2230,6 +2231,7 @@ module.exports.chatClientId = chatClientId;
 module.exports.chatFindByClientId = chatFindByClientId;
 module.exports.CHAT_DEDUP_HEAD_MIN = CHAT_DEDUP_HEAD_MIN;
 module.exports.chatLocationMeta = chatLocationMeta;
+module.exports.chatNewLocationRejected = chatNewLocationRejected;
 module.exports.chatLocationOf = chatLocationOf;
 module.exports.chatLocationPreview = chatLocationPreview;
 module.exports.chatForwardedFromMeta = chatForwardedFromMeta;

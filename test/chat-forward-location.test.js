@@ -5,7 +5,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const {
-  chatLocationMeta, chatLocationPreview, chatForwardIds,
+  chatLocationMeta, chatLocationPreview, chatNewLocationRejected, chatForwardIds,
   chatMessageForwardable, chatBuildForward, chatApplyEdit,
   chatContactStats, CHAT_FORWARD_MAX
 } = require('../server');
@@ -135,4 +135,14 @@ test('kontakt previewida joylashuv chiqadi', () => {
   const stats = chatContactStats(contacts, messages, ME, {});
   assert.strictEqual(stats[0].lastText, '📍 Joylashuv');
   assert.deepStrictEqual(stats[0].lastMessage.location, { lat: 41.3, lng: 69.2 });
+});
+
+test('yangi joylashuv yuborish rad etiladi, eski xabar o‘qiladi', () => {
+  assert.strictEqual(chatNewLocationRejected({ location: { lat: 41.3, lng: 69.2 } }), true);
+  assert.strictEqual(chatNewLocationRejected({ location: null, text: 'salom' }), false);
+  assert.strictEqual(chatNewLocationRejected({ text: 'salom' }), false);
+  assert.strictEqual(chatNewLocationRejected(null), false);
+  // Eski joylashuv xabari preview/forward uchun saqlanadi
+  assert.strictEqual(chatLocationPreview(msg({ location: { lat: 41.3, lng: 69.2 } })),
+    '📍 Joylashuv');
 });
