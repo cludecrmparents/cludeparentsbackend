@@ -1007,11 +1007,12 @@ function chatApplyDelete(list, ids, parentId, centerId, forBoth) {
   list.splice(0, list.length, ...kept);
   return { deleted, removed };
 }
-// Tahrirlash: faqat o'z xabari (from parent:<id>), tizim xabari
-// emas. Matn/caption o'zgaradi, editedAt yoziladi. Faylsiz xabar
-// bo'sh matn bilan qolmaydi; caption bo'shatilishi mumkin.
-// Qaytaradi: {message} yoki {error:'not_found'|'empty'} — begona
-// xabar ham not_found (mavjudligi oshkor bo'lmaydi).
+// Tahrirlash: FAQAT sof matn xabari, faqat o'z xabari (from
+// parent:<id>), tizim xabari emas. Ovoz/rasm/fayl/albom captioni
+// tahrirlanmaydi (2026-12-30 qoida) — bunday xabar 'not_text'
+// bilan rad etiladi, matni o'zgarmaydi. Bo'sh matn ham rad.
+// Qaytaradi: {message} yoki {error:'not_found'|'empty'|'not_text'}
+// — begona xabar not_found (mavjudligi oshkor bo'lmaydi).
 function chatApplyEdit(list, messageId, parentId, centerId, rawText, nowIso) {
   const msg = (list || []).find(m => String(m.id) === String(messageId || ''));
   if (!msg || chatIsSystem(msg) || !msg.from ||
@@ -1019,8 +1020,12 @@ function chatApplyEdit(list, messageId, parentId, centerId, rawText, nowIso) {
       (msg.centerId && String(msg.centerId) !== String(centerId))) {
     return { error: 'not_found' };
   }
+  if (msg.file || chatVoiceOf(msg) ||
+      (typeof msg.albumId === 'string' && msg.albumId.trim())) {
+    return { error: 'not_text' };
+  }
   const text = String(rawText == null ? '' : rawText).trim().slice(0, 4000);
-  if (!text && !msg.file) return { error: 'empty' };
+  if (!text) return { error: 'empty' };
   msg.text = text;
   msg.editedAt = nowIso || new Date().toISOString();
   return { message: chatNormalizeVoice(msg) };
@@ -1393,6 +1398,9 @@ async function chatEditHandler(req, res) {
     });
     if (result.error === 'empty') {
       return res.status(400).json({ success: false, message: 'Xabar bo‘sh bo‘lishi mumkin emas.' });
+    }
+    if (result.error === 'not_text') {
+      return res.status(400).json({ success: false, message: 'Faqat matnli xabar tahrirlanadi.' });
     }
     if (result.error) {
       return res.status(404).json({ success: false, message: 'Xabar topilmadi.' });

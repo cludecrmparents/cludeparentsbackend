@@ -53,20 +53,32 @@ test('voice: audio bo\'lmasa voice tushadi, chatValidateFile file.voice ni saqla
   assert.equal(chatVoiceOf({ file: f }).duration, 4);
 });
 
-test('tahrirlash: faqat o\'z xabari, editedAt, caption bo\'shatiladi', () => {
+test('tahrirlash: faqat sof matn — ovoz/rasm/fayl/albom caption rad etiladi', () => {
   const list = [JSON.parse(JSON.stringify(base)),
     { ...base, id: 'm2', from: { role: 'admin', id: 'c1' }, to: { role: 'parent', id: 'p1' } },
-    { ...base, id: 'm3', text: 'izoh', file: { ...audioFile, type: 'image/png' } }];
+    { ...base, id: 'm3', text: 'izoh', file: { ...audioFile, type: 'image/png' } },
+    { ...base, id: 'm4', text: 'ovoz izohi', voice: { duration: 4, peaks: peaks100 },
+      file: { ...audioFile, voice: { duration: 4, peaks: peaks100 } } },
+    { ...base, id: 'm5', text: 'fayl izohi',
+      file: { ...audioFile, name: 'a.pdf', type: 'application/pdf' } },
+    { ...base, id: 'm6', text: 'albom izohi', albumId: 'alb1', albumIndex: 0,
+      albumCount: 2, file: { ...audioFile, type: 'image/png' } },
+    { ...base, id: 'm7', text: 'albom matni', albumId: 'alb1', albumIndex: 1,
+      albumCount: 2 }];
   const r = chatApplyEdit(list, 'm1', 'p1', 'c1', '  yangi matn ', '2026-12-30T11:00:00.000Z');
-  assert.equal(r.message.text, 'yangi matn');
+  assert.equal(r.message.text, 'yangi matn'); // sof matn tahrirlanadi
   assert.equal(r.message.editedAt, '2026-12-30T11:00:00.000Z');
   assert.equal(chatApplyEdit(list, 'm2', 'p1', 'c1', 'x').error, 'not_found'); // begona
   assert.equal(chatApplyEdit(list, 'm1', 'p2', 'c1', 'x').error, 'not_found'); // boshqa ota-ona
   assert.equal(chatApplyEdit(list, 'm1', 'p1', 'boshqa', 'x').error, 'not_found'); // boshqa markaz
-  assert.equal(chatApplyEdit(list, 'm1', 'p1', 'c1', '   ').error, 'empty'); // faylsiz bo'sh
-  const cap = chatApplyEdit(list, 'm3', 'p1', 'c1', '');
-  assert.equal(cap.message.text, ''); // caption o'chirilishi mumkin
-  assert.ok(cap.message.editedAt);
+  assert.equal(chatApplyEdit(list, 'm1', 'p1', 'c1', '   ').error, 'empty'); // bo'sh matn
+  for (const id of ['m3', 'm4', 'm5', 'm6', 'm7']) {
+    const before = list.find(m => m.id === id).text;
+    assert.equal(chatApplyEdit(list, id, 'p1', 'c1', 'yangi').error, 'not_text', id);
+    assert.equal(chatApplyEdit(list, id, 'p1', 'c1', '').error, 'not_text', id + ' bo\'sh ham');
+    assert.equal(list.find(m => m.id === id).text, before, id + ' matni o\'zgarmadi');
+    assert.equal(list.find(m => m.id === id).editedAt, undefined, id + ' editedAt yo\'q');
+  }
 });
 
 test('disappearing: convKey tartibdan qat\'i nazar bir xil, admin = markaz id', () => {
