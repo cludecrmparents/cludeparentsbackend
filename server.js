@@ -579,6 +579,9 @@ app.get('/api/parent/dashboard', requireConfig, auth, subscriptionGuard, async (
 // ro'yxati (CRM/teacher/student panellari ham shu joyni o'qiydi),
 // so'nggi 1000 xabar. Xabar: {id, centerId, from:{role,id,name},
 // to:{role,id,name}, text, file:{url,name,type,size}|null, createdAt,
+// albumId:string|null, albumIndex:0-based, albumCount, asDocument:bool
+// (Telegram albomi: har element alohida xabar, caption birinchisida;
+// asDocument=true — rasm/video ham hujjat kartasi bo'lib chiqadi),
 // readBy:['role:id','id'], deletedFor:['role:id']} (faqat o'zi uchun
 // o'chirilganlar — shu kalit egasiga xabar ko'rinmaydi). Ota-ona
 // role='parent', id = parents JSON
@@ -591,10 +594,34 @@ function settingsOf(center) {
   if (typeof s === 'string') { try { s = JSON.parse(s) || {}; } catch { s = {}; } }
   return (s && typeof s === 'object' && !Array.isArray(s)) ? s : {};
 }
+// Albom maydonlari (umumiy protokol, hamma panel bir xil):
+// albumId string|null, albumIndex 0-based, albumCount, asDocument bool.
+// Buzilgan qiymat albomni bekor qiladi (null/0/1), asDocument faqat
+// aniq true bo'lsa true. Albom bo'lmasa ham 4 maydon doim qaytadi.
+function chatAlbumMeta(src) {
+  const s = (src && typeof src === 'object') ? src : {};
+  const rawId = typeof s.albumId === 'string' ? s.albumId.trim() : '';
+  const count = Number(s.albumCount);
+  const index = Number(s.albumIndex);
+  const valid = /^[A-Za-z0-9._:-]{1,80}$/.test(rawId) &&
+    Number.isInteger(count) && count >= 2 && count <= 10 &&
+    Number.isInteger(index) && index >= 0 && index < count;
+  return {
+    albumId: valid ? rawId : null,
+    albumIndex: valid ? index : 0,
+    albumCount: valid ? count : 1,
+    asDocument: s.asDocument === true
+  };
+}
+function chatNormalizeAlbum(m) {
+  if (m && typeof m === 'object') Object.assign(m, chatAlbumMeta(m));
+  return m;
+}
 function chatMessagesOf(center) {
   const chat = settingsOf(center).chat;
   const list = chat && Array.isArray(chat.messages) ? chat.messages : [];
-  return list.filter(m => m && typeof m === 'object' && m.id && m.from && m.to).slice(-1000);
+  return list.filter(m => m && typeof m === 'object' && m.id && m.from && m.to)
+    .slice(-1000).map(chatNormalizeAlbum);
 }
 function chatIsReadBy(msg, role, id) {
   const rb = Array.isArray(msg.readBy) ? msg.readBy.map(String) : [];
@@ -699,6 +726,34 @@ async function chatContactsData(parent) {
     .forEach(p => contacts.push({ role: 'parent', id: String(p.id), name: String(p.fullName || '').trim() || 'Ota-ona', avatar: p.photo || null }));
   return { center, contacts };
 }
+// Albom previewi: caption bo'lsa caption, bo'lmasa "4 ta rasm"
+// (hujjat/fayl bo'lsa "4 ta fayl", video bo'lsa "4 ta video").
+function chatAlbumPreviewInfo(messages, msg) {
+  const meta = chatAlbumMeta(msg);
+  if (!meta.albumId) return null;
+  const fromKey = chatKey(msg.from.role, msg.from.id);
+  const toKey = chatKey(msg.to.role, msg.to.id);
+  const group = (messages || []).filter(x => x && x.from && x.to &&
+    chatAlbumMeta(x).albumId === meta.albumId &&
+    chatKey(x.from.role, x.from.id) === fromKey &&
+    chatKey(x.to.role, x.to.id) === toKey)
+    .sort((a, b) => chatAlbumMeta(a).albumIndex - chatAlbumMeta(b).albumIndex);
+  const caption = group.map(x => String(x.text || '').trim()).filter(Boolean)[0] || '';
+  if (caption) return { caption, text: caption };
+  const kinds = group.map(x => {
+    if (!x.file || x.asDocument === true) return 'fayl';
+    const type = String(x.file.type || '').toLowerCase();
+    if (type.startsWith('image/') && type !== 'image/svg+xml') return 'rasm';
+    if (type.startsWith('video/')) return 'video';
+    return 'fayl';
+  });
+  const kind = kinds.length && kinds.every(k => k === kinds[0]) ? kinds[0] : 'fayl';
+  return { caption: '', text: meta.albumCount + ' ta ' + kind };
+}
+function chatAlbumPreview(messages, msg) {
+  const info = chatAlbumPreviewInfo(messages, msg);
+  return info ? info.text : null;
+}
 function chatContactStats(contacts, messages, me) {
   const myKey = chatKey(me.role, me.id);
   const byKey = new Map(contacts.map(c => [chatKey(c.role, c.id),
@@ -714,11 +769,18 @@ function chatContactStats(contacts, messages, me) {
     const c = byKey.get(otherKey);
     if (toKey === myKey && !chatIsReadBy(m, me.role, me.id)) c.unread += 1;
     if (!c.lastAt || String(m.createdAt || '') >= String(c.lastAt)) {
+      const meta = chatAlbumMeta(m);
+      // Albomning oxirgi elementi preview bo'ladi: caption (birinchi
+      // elementda) yoki "N ta rasm" — fayl nomi emas.
+      const albumInfo = meta.albumId ? chatAlbumPreviewInfo(
+        messages.filter(x => !chatDeletedFor(x, me.role, me.id)), m) : null;
+      const albumText = albumInfo ? albumInfo.text : null;
       c.lastAt = m.createdAt || null;
-      c.lastText = m.text || (m.file ? (m.file.name || 'Fayl') : '');
+      c.lastText = albumText || m.text || (m.file ? (m.file.name || 'Fayl') : '');
       c.lastMessage = {
-        text: m.text || '', file: m.file || null, createdAt: m.createdAt || null,
-        fromMe: fromKey === myKey
+        text: albumInfo ? albumInfo.caption : (m.text || ''),
+        file: m.file || null, createdAt: m.createdAt || null,
+        fromMe: fromKey === myKey, ...meta
       };
     }
   }
@@ -885,9 +947,17 @@ async function notifyAdminChat(message) {
     if (!supabase || !message || !message.to || message.to.role !== 'admin') return;
     const from = message.from || {};
     const file = message.file || null;
-    const body = String(message.text || '').trim() || (file
-      ? (String(file.type || '').startsWith('image/') ? 'Rasm yubordi'
-        : String(file.type || '').startsWith('video/') ? 'Video yubordi'
+    const meta = chatAlbumMeta(message);
+    // Albom bitta push beradi: faqat birinchi element (caption o'shanda).
+    if (meta.albumId && meta.albumIndex > 0) return;
+    const albumBody = meta.albumId
+      ? meta.albumCount + ' ta ' + (meta.asDocument ? 'fayl'
+        : file && String(file.type || '').startsWith('video/') ? 'video'
+        : file && String(file.type || '').startsWith('image/') ? 'rasm' : 'fayl') + ' yubordi'
+      : null;
+    const body = String(message.text || '').trim() || albumBody || (file
+      ? (!meta.asDocument && String(file.type || '').startsWith('image/') ? 'Rasm yubordi'
+        : !meta.asDocument && String(file.type || '').startsWith('video/') ? 'Video yubordi'
         : 'Fayl yubordi: ' + String(file.name || 'fayl'))
       : 'Yangi xabar');
     const now = new Date().toISOString();
@@ -933,6 +1003,9 @@ app.post('/api/chat/messages', requireConfig, auth, subscriptionGuard, chatLimit
       from: me,
       to: { role, id: String(id), name: ctx.contact.name },
       text, file, createdAt: new Date().toISOString(),
+      // Albom/hujjat maydonlari sanitizatsiya bilan saqlanadi va
+      // javobda ham, pollda ham aynan shu ko'rinishda qaytadi.
+      ...chatAlbumMeta(req.body),
       readBy: [chatKey(me.role, me.id), me.id]
     };
     await saveChatMessages(ctx.parent._adminId, (list) => { list.push(message); });
@@ -1012,7 +1085,10 @@ app.post('/api/chat/upload', requireConfig, auth, subscriptionGuard, chatLimiter
       const extMatch = origName.match(/\.([a-z0-9]{1,10})$/i);
       const ext = extMatch ? extMatch[1].toLowerCase() : 'bin';
       const asDownload = CHAT_DOWNLOAD_EXTS.includes(ext) || CHAT_DOWNLOAD_TYPES.includes(type);
-      const isMedia = !asDownload && (type.startsWith('image/') || type.startsWith('video/'));
+      // Hujjat sifatida yuborilgan rasm/video ham attachment bo'lib
+      // saqlanadi: bosilsa ochilmay, yuklab olinadi (type saqlanadi).
+      const asDocument = req.body && (req.body.asDocument === '1' || req.body.asDocument === 'true');
+      const isMedia = !asDownload && !asDocument && (type.startsWith('image/') || type.startsWith('video/'));
       const storedType = asDownload ? 'application/octet-stream' : type;
       const key = `chat/${parent._adminId}/${parent.id}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
       // Rasm/video joyida ochiladi, qolgan fayl bosilganda yuklab olinadi.
@@ -1150,3 +1226,5 @@ module.exports.chatDeletedFor = chatDeletedFor;
 module.exports.chatApplyDelete = chatApplyDelete;
 module.exports.r2ChatKeyFromUrl = r2ChatKeyFromUrl;
 module.exports.CHAT_DELETE_MAX = CHAT_DELETE_MAX;
+module.exports.chatAlbumMeta = chatAlbumMeta;
+module.exports.chatAlbumPreview = chatAlbumPreview;

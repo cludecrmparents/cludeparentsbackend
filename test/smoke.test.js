@@ -252,3 +252,64 @@ test('chat statistika: deletedFor preview ni oldingi xabarga qaytaradi', () => {
   assert.equal(out[0].lastText, 'Birinchi');
   assert.equal(out[0].unread, 0); // o'chirilgani unread ga ham kirmaydi
 });
+
+test('chat albom: maydonlar sanitizatsiyasi (umumiy protokol)', () => {
+  const { chatAlbumMeta, chatMessagesOf } = require('../server');
+  assert.deepEqual(chatAlbumMeta({ albumId: 'album:1-abc', albumIndex: 2, albumCount: 4, asDocument: true }),
+    { albumId: 'album:1-abc', albumIndex: 2, albumCount: 4, asDocument: true });
+  // Albom yo'q: null/0/1/false doim qaytadi
+  assert.deepEqual(chatAlbumMeta({}), { albumId: null, albumIndex: 0, albumCount: 1, asDocument: false });
+  assert.deepEqual(chatAlbumMeta(null), { albumId: null, albumIndex: 0, albumCount: 1, asDocument: false });
+  // Buzilgan: index countdan katta, count 1, yomon id, asDocument string
+  assert.deepEqual(chatAlbumMeta({ albumId: 'a1', albumIndex: 4, albumCount: 4, asDocument: 'yes' }),
+    { albumId: null, albumIndex: 0, albumCount: 1, asDocument: false });
+  assert.equal(chatAlbumMeta({ albumId: 'a1', albumIndex: 0, albumCount: 1 }).albumId, null);
+  assert.equal(chatAlbumMeta({ albumId: '<script>', albumIndex: 0, albumCount: 2 }).albumId, null);
+  assert.equal(chatAlbumMeta({ albumId: 'x'.repeat(81), albumIndex: 0, albumCount: 2 }).albumId, null);
+  assert.equal(chatAlbumMeta({ albumId: 'a1', albumIndex: 0.5, albumCount: 2 }).albumId, null);
+  assert.equal(chatAlbumMeta({ albumId: 'a1', albumIndex: -1, albumCount: 2 }).albumId, null);
+  // Saqlangan eski xabar (maydonlarsiz) ham normallashib qaytadi
+  const center = { telegramsettings: { chat: { messages: [
+    { id: 'old', from: { role: 'admin', id: 'c1' }, to: { role: 'parent', id: 'p1' }, text: 'Salom' },
+    { id: 'alb', from: { role: 'admin', id: 'c1' }, to: { role: 'parent', id: 'p1' }, text: '',
+      albumId: 'album:9', albumIndex: 1, albumCount: 3, asDocument: true }
+  ] } } };
+  const msgs = chatMessagesOf(center);
+  assert.deepEqual(
+    msgs.map(m => [m.albumId, m.albumIndex, m.albumCount, m.asDocument]),
+    [[null, 0, 1, false], ['album:9', 1, 3, true]]);
+});
+
+test('chat albom: kontakt preview caption yoki "N ta rasm/fayl"', () => {
+  const { chatContactStats } = require('../server');
+  const img = n => ({ url: 'https://x/' + n, name: n, type: 'image/jpeg', size: 10 });
+  const album = (id, i, text, file, asDocument) => ({
+    id, centerId: 'c1', from: { role: 'teacher', id: 't1' }, to: { role: 'parent', id: 'p1' },
+    text, file, createdAt: '2026-12-30T10:0' + i + ':00Z', readBy: ['teacher:t1'],
+    albumId: 'album:7', albumIndex: i, albumCount: 4, asDocument: !!asDocument
+  });
+  const contacts = [{ role: 'teacher', id: 't1', name: 'Ustoz', avatar: null }];
+  // Captionsiz 4 rasm -> "4 ta rasm" (oxirgi fayl nomi emas)
+  let out = chatContactStats(contacts, [
+    album('a0', 0, '', img('1.jpg')), album('a1', 1, '', img('2.jpg')),
+    album('a2', 2, '', img('3.jpg')), album('a3', 3, '', img('4.jpg'))
+  ], { role: 'parent', id: 'p1' });
+  assert.equal(out[0].lastText, '4 ta rasm');
+  assert.equal(out[0].lastMessage.albumId, 'album:7');
+  assert.equal(out[0].lastMessage.albumCount, 4);
+  assert.equal(out[0].unread, 4);
+  // Caption birinchi elementda -> preview caption
+  out = chatContactStats(contacts, [
+    album('a0', 0, 'Dars rasmlari', img('1.jpg')), album('a1', 1, '', img('2.jpg')),
+    album('a2', 2, '', img('3.jpg')), album('a3', 3, '', img('4.jpg'))
+  ], { role: 'parent', id: 'p1' });
+  assert.equal(out[0].lastText, 'Dars rasmlari');
+  assert.equal(out[0].lastMessage.text, 'Dars rasmlari');
+  // Hujjat sifatida -> "4 ta fayl"
+  out = chatContactStats(contacts, [
+    album('a0', 0, '', img('1.jpg'), true), album('a1', 1, '', img('2.jpg'), true),
+    album('a2', 2, '', img('3.jpg'), true), album('a3', 3, '', img('4.jpg'), true)
+  ], { role: 'parent', id: 'p1' });
+  assert.equal(out[0].lastText, '4 ta fayl');
+  assert.equal(out[0].lastMessage.asDocument, true);
+});
