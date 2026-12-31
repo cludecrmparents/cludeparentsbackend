@@ -52,7 +52,7 @@ test('sanitizeEnc: buzilgan shakllar rad etiladi', () => {
   assert.strictEqual(chatSanitizeEnc(enc({ eph: { ...PUB, x: 'qisqa' } })), null);
   assert.strictEqual(chatSanitizeEnc(enc({ eph: { ...PUB, crv: 'P-384' } })), null);
   assert.strictEqual(chatSanitizeEnc(enc({ iv: '!!!' })), null);
-  assert.strictEqual(chatSanitizeEnc(enc({ ct: 'A'.repeat(40001) })), null);
+  assert.strictEqual(chatSanitizeEnc(enc({ ct: 'A'.repeat(160001) })), null);
   assert.strictEqual(chatSanitizeEnc(enc({ wrap: {} })), null);
   const many = {};
   for (let i = 0; i < 31; i++) many['device' + i + 'xx'] = { iv: 'aXY=', ct: 'Y3Q=' };

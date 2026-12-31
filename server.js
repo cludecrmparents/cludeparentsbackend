@@ -37,7 +37,9 @@ app.use(cors({
     return cb(null, false); // begona origin: 500 HTML emas, shunchaki CORS yo'q
   }
 }));
-app.use(express.json({ limit: '100kb' }));
+// 1mb: uzun chat xabari (20 ming belgi) E2EE base64 da ~110kb
+// bo'ladi — eski 100kb limit uni 413 bilan rad etardi.
+app.use(express.json({ limit: '1mb' }));
 
 const pick = (o, ...n) => { for (const k of n) if (o && o[k] !== undefined && o[k] !== null) return o[k]; };
 const idOf = r => String(pick(r, 'id', '_id') || '');
@@ -862,6 +864,17 @@ function chatNormalizeForwarded(m) {
 // umumiy 'e2ee.bin', forwardedFrom serverda saqlanmaydi.
 const CHAT_E2EE_PREVIEW = '🔒 Shifrlangan xabar';
 const CHAT_E2EE_MAX_DEVICES = 10;
+// Uzun matn: 20 ming belgi (kirill 40kb, emoji 80kb UTF-8) E2EE
+// payload base64 da ~107 ming belgi bo'ladi. Eski 40000 limit
+// ~15 ming kirill belgidan uzun xabarni rad etardi (soat osilib
+// qolardi). 160000 ~120kb plaintextga yetadi, DB JSON ham sig'adi.
+const CHAT_ENC_CT_MAX = 160000;
+const CHAT_TEXT_MAX = 20000;
+const CHAT_TOO_LONG = 'Xabar juda uzun. Qisqartirib qayta yuboring.';
+function chatEncTooLong(raw) {
+  return !!(raw && typeof raw === 'object' && typeof raw.ct === 'string' &&
+    raw.ct.length > CHAT_ENC_CT_MAX);
+}
 function chatDeviceIdMeta(v) {
   const id = typeof v === 'string' ? v.trim() : '';
   return /^[A-Za-z0-9_-]{8,64}$/.test(id) ? id : null;
@@ -922,7 +935,7 @@ function chatSanitizeEnc(src) {
   if (!v || v.v !== 1) return null;
   const eph = chatPublicKeyMeta(v.eph);
   const iv = chatB64Meta(v.iv, 32);
-  const ct = chatB64Meta(v.ct, 40000);
+  const ct = chatB64Meta(v.ct, CHAT_ENC_CT_MAX);
   if (!eph || !iv || !ct) return null;
   const wrap = chatSanitizeWrap(v.wrap);
   if (!wrap) return null;
@@ -1565,6 +1578,7 @@ function chatApplyEdit(list, messageId, parentId, centerId, rawText, nowIso, raw
   // E2EE tahrir: yangi matn enc ichida, serverda text '' qoladi.
   // Eski plaintext xabar ham enc bilan tahrirlanishi mumkin.
   if (rawEnc != null) {
+    if (chatEncTooLong(rawEnc)) return { error: 'too_long' };
     const enc = chatSanitizeEnc(rawEnc);
     if (!enc) return { error: 'bad_enc' };
     msg.enc = enc;
@@ -1575,7 +1589,7 @@ function chatApplyEdit(list, messageId, parentId, centerId, rawText, nowIso, raw
   }
   // enc xabar plaintext bilan tahrirlanmaydi (sizib chiqmasin).
   if (chatIsEnc(msg)) return { error: 'bad_enc' };
-  const text = String(rawText == null ? '' : rawText).trim().slice(0, 4000);
+  const text = String(rawText == null ? '' : rawText).trim().slice(0, CHAT_TEXT_MAX);
   if (!text) return { error: 'empty' };
   msg.text = text;
   msg.editedAt = nowIso || new Date().toISOString();
@@ -2026,7 +2040,7 @@ app.post('/api/chat/messages', requireConfig, auth, subscriptionGuard, chatLimit
   try {
     const role = String((req.body && req.body.toRole) || '');
     const id = String((req.body && req.body.toId) || '');
-    const text = String((req.body && req.body.text) || '').trim().slice(0, 4000);
+    const text = String((req.body && req.body.text) || '').trim().slice(0, CHAT_TEXT_MAX);
     if (req.body && req.body.file && Number(req.body.file.size) > CHAT_MAX_FILE_SIZE) {
       return res.status(400).json({ success: false, message: CHAT_FILE_TOO_BIG });
     }
@@ -2040,6 +2054,9 @@ app.post('/api/chat/messages', requireConfig, auth, subscriptionGuard, chatLimit
     const location = null;
     let enc = null;
     if (req.body && req.body.enc != null) {
+      if (chatEncTooLong(req.body.enc)) {
+        return res.status(413).json({ success: false, message: CHAT_TOO_LONG });
+      }
       enc = chatSanitizeEnc(req.body.enc);
       if (!enc) return res.status(400).json({ success: false, message: 'Shifrlangan xabar noto‘g‘ri.' });
     }
@@ -2093,6 +2110,9 @@ async function chatEditHandler(req, res) {
     });
     if (result.error === 'empty') {
       return res.status(400).json({ success: false, message: 'Xabar bo‘sh bo‘lishi mumkin emas.' });
+    }
+    if (result.error === 'too_long') {
+      return res.status(413).json({ success: false, message: CHAT_TOO_LONG });
     }
     if (result.error === 'bad_enc') {
       return res.status(400).json({ success: false, message: 'Shifrlangan xabar noto‘g‘ri.' });
@@ -2551,13 +2571,16 @@ app.post('/api/chat/send-file', requireConfig, auth, subscriptionGuard, chatUplo
       const body = req.body || {};
       const role = String(body.toRole || '');
       const id = String(body.toId || '');
-      const text = String(body.text || '').trim().slice(0, 4000);
+      const text = String(body.text || '').trim().slice(0, CHAT_TEXT_MAX);
       const clientId = chatClientId(body.clientId);
       let enc = null;
       if (body.enc != null && body.enc !== '') {
         let rawEnc = body.enc;
         if (typeof rawEnc === 'string') {
           try { rawEnc = JSON.parse(rawEnc); } catch { rawEnc = null; }
+        }
+        if (chatEncTooLong(rawEnc)) {
+          return res.status(413).json({ success: false, message: CHAT_TOO_LONG });
         }
         enc = chatSanitizeEnc(rawEnc);
         if (!enc) {
@@ -3104,7 +3127,9 @@ app.use((req, res) => res.status(404).json({ success: false, message: 'Topilmadi
 app.use((err, req, res, next) => {
   if (res.headersSent) return next(err);
   const status = err && err.type === 'entity.parse.failed' ? 400 : (err && err.status) || 500;
-  res.status(status).json({ success: false, message: status === 400 ? 'So‘rov noto‘g‘ri.' : 'Server xatosi. Keyinroq qayta urining.' });
+  const message = status === 413 ? CHAT_TOO_LONG
+    : status === 400 ? 'So‘rov noto‘g‘ri.' : 'Server xatosi. Keyinroq qayta urining.';
+  res.status(status).json({ success: false, message });
 });
 if (require.main === module) app.listen(PORT, () => console.log(`CludeParentsBackend ${PORT} portda`));
 module.exports = app;
@@ -3193,6 +3218,10 @@ module.exports.chatKeysForTargets = chatKeysForTargets;
 module.exports.chatNotifyBody = chatNotifyBody;
 module.exports.CHAT_E2EE_PREVIEW = CHAT_E2EE_PREVIEW;
 module.exports.CHAT_E2EE_MAX_DEVICES = CHAT_E2EE_MAX_DEVICES;
+module.exports.CHAT_ENC_CT_MAX = CHAT_ENC_CT_MAX;
+module.exports.CHAT_TEXT_MAX = CHAT_TEXT_MAX;
+module.exports.CHAT_TOO_LONG = CHAT_TOO_LONG;
+module.exports.chatEncTooLong = chatEncTooLong;
 
 module.exports.studentJournal = studentJournal;
 module.exports.journalSvc = journalSvc;
