@@ -718,7 +718,7 @@ app.get('/api/parent/homework/:studentId', requireConfig, auth, subscriptionGuar
 // role='parent', id = parents JSON
 // ichidagi id. Kontaktlar: admin, o'qituvchilar, o'quvchilar va boshqa
 // ota-onalar — faqat o'z markazi.
-const CHAT_ROLES = ['admin', 'teacher', 'student', 'parent'];
+const CHAT_ROLES = ['admin', 'teacher', 'student', 'parent', 'staff'];
 const chatKey = (role, id) => role + ':' + String(id);
 function settingsOf(center) {
   let s = pick(center || {}, 'telegramsettings', 'telegramSettings') || {};
@@ -1096,7 +1096,7 @@ function chatKeysMap(chat) {
   const out = {};
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
     for (const [key, entry] of Object.entries(raw)) {
-      const m = String(key).match(/^(admin|teacher|student|parent):(.+)$/);
+      const m = String(key).match(/^(admin|teacher|student|parent|staff):(.+)$/);
       if (!m || !entry || typeof entry !== 'object') continue;
       const devices = {};
       const rawDevices = (entry.devices && typeof entry.devices === 'object' &&
@@ -1325,10 +1325,11 @@ async function requireCurrentParent(req, res, next) {
 }
 async function chatContactsData(parent) {
   const adminId = String(parent._adminId || '');
-  const [center, teachers, students] = await Promise.all([
+  const [center, teachers, students, staff] = await Promise.all([
     one('admincustomers', adminId),
     chatRows('teachers', adminId),
-    chatRows('students', adminId)
+    chatRows('students', adminId),
+    chatRows('staff', adminId)
   ]);
   if (!center) return null;
   const settings = settingsOf(center);
@@ -1347,6 +1348,9 @@ async function chatContactsData(parent) {
   parentsOfCenter(center)
     .filter(p => String(p.id) !== String(parent.id))
     .forEach(p => contacts.push({ role: 'parent', id: String(p.id), name: String(p.fullName || '').trim() || 'Ota-ona', avatar: p.photo || null }));
+  staff
+    .filter(x => String(adminOf(x) || '') === adminId)
+    .forEach(x => contacts.push({ role: 'staff', id: idOf(x), name: chatPersonName(x) || 'Xodim', avatar: x.avatar || null }));
   return { center, contacts };
 }
 // Albom previewi: caption bo'lsa caption, bo'lmasa "4 ta rasm"
@@ -1429,7 +1433,7 @@ function chatContactStats(contacts, messages, me, disappearing) {
       };
     }
   }
-  const roleOrder = { admin: 0, teacher: 1, student: 2, parent: 3 };
+  const roleOrder = { admin: 0, teacher: 1, student: 2, parent: 3, staff: 4 };
   return [...byKey.values()].sort((a, b) =>
     String(b.lastAt || '').localeCompare(String(a.lastAt || '')) ||
     roleOrder[a.role] - roleOrder[b.role] ||
@@ -1706,7 +1710,7 @@ function presenceMapFromRows(list, nowMs) {
     let role = String(r.sentbyrole || '');
     let personId = String(r.sentby || '');
     if (!CHAT_ROLES.includes(role) || !personId) {
-      const m = String(r.message || '').match(/^(admin|teacher|student|parent):(.+)$/);
+      const m = String(r.message || '').match(/^(admin|teacher|student|parent|staff):(.+)$/);
       if (!m) continue;
       role = m[1]; personId = m[2];
     }
@@ -3212,6 +3216,7 @@ module.exports.chatVoiceDurationLabel = chatVoiceDurationLabel;
 module.exports.chatVoiceOf = chatVoiceOf;
 module.exports.chatNormalizeVoice = chatNormalizeVoice;
 module.exports.chatConvKey = chatConvKey;
+module.exports.CHAT_ROLES = CHAT_ROLES;
 module.exports.chatDisappearingSeconds = chatDisappearingSeconds;
 module.exports.chatDisappearingMap = chatDisappearingMap;
 module.exports.CHAT_DISAPPEARING_VALUES = CHAT_DISAPPEARING_VALUES;
