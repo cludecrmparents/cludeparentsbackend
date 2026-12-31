@@ -11,6 +11,7 @@ const { createClient } = require('@supabase/supabase-js');
 const { getBuildInfo } = require('./utils/buildInfo');
 const journalSvc = require('./utils/journal');
 const homeworkSvc = require('./utils/homework');
+const parentNotif = require('./utils/parentNotifications');
 
 const app = express();
 const PORT = process.env.PORT || 5002;
@@ -2687,6 +2688,243 @@ app.post('/api/chat/messages/delete', requireConfig, auth, subscriptionGuard, ch
   }
 });
 
+// ---- Bildirishnomalar paneli ----
+// Hodisalar (davomat/to'lov/imtihon/uy vazifasi/jurnal bahosi)
+// notifications jadvalida ota-ona nomiga turadi
+// (recipientrole='parent', deterministik id — utils/
+// parentNotifications). Yangi hodisani odatda CRM backend FCM
+// kuzatuvchisi yozadi va push yuboradi; bu endpoint yetishmaganini
+// biriktirilgan farzandlar ma'lumotidan to'ldiradi (eski tarix
+// o'qilgan bo'lib yoziladi — push yog'maydi), o'qilgan holati
+// shu qatorda saqlanadi. Chat o'qilmaganlari jonli chiqadi
+// (o'qish holati chatning o'zida), qarz/keyingi to'lov
+// eslatmalari ham jonli — ular unread hisobiga kirmaydi.
+const NOTIF_WINDOW_MS = 60 * 24 * 60 * 60 * 1000;
+async function deriveParentEvents(parent, students, center) {
+  const adminId = String(parent._adminId || '');
+  const since = Date.now() - NOTIF_WINDOW_MS;
+  const events = [];
+  for (const student of students) {
+    const sid = idOf(student);
+    const name = pick(student, 'fullname', 'fullName') || '';
+    const [attendances, payments] = await Promise.all([
+      rows('attendances', q => q.eq('studentid', sid)).catch(() => []),
+      rows('payments', q => q.eq('studentid', sid)).catch(() => [])
+    ]);
+    for (const a of attendances) {
+      if (String(adminOf(a) || adminId) !== adminId) continue;
+      const ev = parentNotif.attendanceEvent(a, name);
+      if (ev) events.push(ev);
+    }
+    for (const p of payments) {
+      if (String(adminOf(p) || adminId) !== adminId) continue;
+      const ev = parentNotif.paymentEvent(p, name);
+      if (ev) events.push(ev);
+    }
+    events.push(...parentNotif.settingsEvents(center, sid, name));
+  }
+  return events.filter(ev => {
+    const t = Date.parse(ev.eventAt || '');
+    return !Number.isFinite(t) || t >= since;
+  });
+}
+// Qarz va yaqin to'lov eslatmasi (dashboard kartasidagi kabi,
+// lekin ro'yxatda ham ko'rinadi). Saqlanmaydi, unread emas.
+async function parentReminders(parent, students) {
+  const adminId = String(parent._adminId || '');
+  const fmtMoney = n => Number(n || 0).toLocaleString('uz-UZ') + " so'm";
+  const out = [];
+  for (const student of students) {
+    const sid = idOf(student);
+    const name = pick(student, 'fullname', 'fullName') || '';
+    const debts = await rows('debts', q => q.eq('entityid', sid)).catch(() => []);
+    const debtAmount = debts
+      .filter(d => ['unpaid', 'partial'].includes(String(d.status || '').toLowerCase()) &&
+        String(adminOf(d) || adminId) === adminId)
+      .reduce((s, d) => s + Math.max(0, money(d.amount) - money(pick(d, 'paidamount', 'paidAmount'))), 0);
+    if (debtAmount > 0) out.push({
+      id: 'reminder-debt-' + sid, kind: 'debt', severity: 'bad',
+      title: 'Qarz', message: `${name}: ${fmtMoney(debtAmount)} qarz bor.`,
+      studentId: sid, studentName: name, eventAt: null,
+      isRead: true, reminder: true
+    });
+    const nextPay = pick(student, 'nextpaymentdate', 'nextPaymentDate');
+    const days = nextPay ? daysUntil(nextPay) : null;
+    if (days !== null && days <= 7) {
+      const monthly = money(pick(student, 'paymentamount', 'paymentAmount', 'monthlypayment', 'monthlyPayment'));
+      out.push({
+        id: 'reminder-nextpay-' + sid, kind: 'payment', severity: days < 0 ? 'bad' : 'warn',
+        title: "Keyingi to'lov eslatmasi",
+        message: `${name}: ` + (days < 0
+          ? `to'lov sanasi ${Math.abs(days)} kun oldin o'tib ketgan.`
+          : days === 0 ? "to'lov bugun." : `${days} kundan keyin to'lov.`) +
+          (monthly ? ` Summa: ${fmtMoney(monthly)}.` : ''),
+        studentId: sid, studentName: name, eventAt: null,
+        isRead: true, reminder: true
+      });
+    }
+  }
+  return out;
+}
+// O'qilmagan chat: yuboruvchi bo'yicha guruhlanadi (albom bitta
+// hisoblanadi). Enc xabarda matn chiqmaydi — "Yangi xabar".
+function parentChatNotifications(center, parent) {
+  const me = chatMe(parent);
+  const myKey = chatKey(me.role, me.id);
+  const bySender = new Map();
+  for (const m of chatMessagesOf(center)) {
+    if (chatIsSystem(m) || chatDeletedFor(m, me.role, me.id)) continue;
+    if (chatKey(m.to.role, m.to.id) !== myKey) continue;
+    if (chatIsReadBy(m, me.role, me.id)) continue;
+    const meta = chatAlbumMeta(m);
+    if (meta.albumId && meta.albumIndex > 0) continue;
+    const fromKey = chatKey(m.from.role, m.from.id);
+    const prev = bySender.get(fromKey);
+    const body = chatNotifyBody(m) || chatVoicePreview(m) ||
+      String(m.text || '').trim() || chatLocationPreview(m) ||
+      (m.file ? 'Fayl yubordi' : 'Yangi xabar');
+    if (!prev) {
+      bySender.set(fromKey, {
+        id: 'chat-' + fromKey, kind: 'chat', severity: 'ok',
+        title: String(m.from.name || 'Chat'),
+        message: body.slice(0, 200),
+        studentId: '', studentName: '',
+        chatRole: m.from.role, chatId: String(m.from.id),
+        count: 1, eventAt: m.createdAt || null, isRead: false
+      });
+    } else {
+      prev.count += 1;
+      if (String(m.createdAt || '') >= String(prev.eventAt || '')) {
+        prev.eventAt = m.createdAt || prev.eventAt;
+        prev.message = body.slice(0, 200);
+        prev.title = String(m.from.name || prev.title);
+      }
+    }
+  }
+  return [...bySender.values()];
+}
+const notifLimiter = rateLimit({ windowMs: 60 * 1000, max: 240, standardHeaders: true, legacyHeaders: false,
+  message: { success: false, message: 'Juda tez yuboryapsiz. Biroz kuting.' } });
+app.get('/api/parent/notifications', requireConfig, auth, subscriptionGuard, notifLimiter, async (req, res) => {
+  try {
+    const parent = await currentParent(req, res);
+    if (!parent) return;
+    const linked = await linkedPeople(parent);
+    const center = await one('admincustomers', parent._adminId);
+    if (!center) return res.status(404).json({ success: false, message: 'Markaz topilmadi.' });
+    const studentIds = new Set(linked.students.map(idOf));
+    const [events, reminders, stored] = await Promise.all([
+      deriveParentEvents(parent, linked.students, center),
+      parentReminders(parent, linked.students),
+      rows('notifications', q => q.eq('recipientid', String(parent.id))
+        .eq('recipientrole', 'parent')).catch(() => [])
+    ]);
+    const now = Date.now();
+    const byId = new Map();
+    for (const r of stored) {
+      if (r.isactive === false) continue;
+      // Biriktirish olib tashlangan farzand yozuvi chiqmaydi.
+      if (!studentIds.has(String(r.sentby || ''))) continue;
+      byId.set(String(r.id), r);
+    }
+    const hasBaseline = byId.size > 0;
+    const derivedById = new Map();
+    const toInsert = [];
+    for (const ev of events) {
+      const id = parentNotif.parentNotifId(parent.id, ev.key);
+      derivedById.set(id, ev);
+      if (!byId.has(id)) {
+        const row = parentNotif.notificationRow(parent.id, ev, {
+          isRead: parentNotif.backlogIsRead(ev.eventAt, hasBaseline, now),
+          now
+        });
+        byId.set(id, row);
+        toInsert.push(row);
+      }
+    }
+    if (toInsert.length) {
+      // Deterministik id: parallel yozuvda dublikat xatosi
+      // e'tiborsiz — qator baribir bitta bo'ladi.
+      const { error } = await supabase.from('notifications').insert(toInsert);
+      if (error) {
+        for (const row of toInsert) {
+          await supabase.from('notifications').insert(row).then(
+            () => {}, () => {});
+        }
+      }
+    }
+    const list = [...byId.values()].map(r => {
+      const ev = derivedById.get(String(r.id));
+      const kind = String(r.type || '').replace(/^parent_/, '') || 'info';
+      return {
+        id: String(r.id), kind,
+        severity: (ev && ev.severity) || parentNotif.severityFromText(kind, r.message),
+        title: r.title || 'Bildirishnoma', message: r.message || '',
+        studentId: String(r.sentby || ''), studentName: r.sentbyname || '',
+        eventAt: (ev && ev.eventAt) || r.createdat || null,
+        isRead: r.isread === true
+      };
+    });
+    const chat = parentChatNotifications(center, parent);
+    const all = [...reminders, ...chat, ...list]
+      .sort((a, b) => {
+        if (!!a.reminder !== !!b.reminder) return a.reminder ? -1 : 1;
+        return String(b.eventAt || '').localeCompare(String(a.eventAt || ''));
+      })
+      .slice(0, 120);
+    return res.json({
+      success: true,
+      notifications: all,
+      unreadCount: list.filter(n => !n.isRead).length,
+      chatUnread: chat.reduce((s, n) => s + (n.count || 1), 0)
+    });
+  } catch (e) {
+    console.error('Parent notifications:', e.message);
+    res.status(500).json({ success: false, message: "Ma'lumot yuklanmadi." });
+  }
+});
+async function parentUnreadCount(parentId) {
+  const stored = await rows('notifications', q => q
+    .eq('recipientid', String(parentId)).eq('recipientrole', 'parent'))
+    .catch(() => []);
+  return stored.filter(r => r.isactive !== false && r.isread !== true).length;
+}
+app.post('/api/parent/notifications/read', requireConfig, auth, subscriptionGuard, notifLimiter, async (req, res) => {
+  try {
+    const parent = await currentParent(req, res);
+    if (!parent) return;
+    const id = String((req.body && req.body.id) || '');
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+      return res.status(400).json({ success: false, message: 'Bildirishnoma topilmadi.' });
+    }
+    // Faqat o'z qatori o'qilgan bo'ladi.
+    const { error } = await supabase.from('notifications')
+      .update({ isread: true, updatedat: new Date().toISOString() })
+      .eq('id', id).eq('recipientid', String(parent.id))
+      .eq('recipientrole', 'parent');
+    if (error) throw new Error(error.message);
+    return res.json({ success: true, unreadCount: await parentUnreadCount(parent.id) });
+  } catch (e) {
+    console.error('Parent notification read:', e.message);
+    res.status(500).json({ success: false, message: 'Saqlanmadi.' });
+  }
+});
+app.post('/api/parent/notifications/read-all', requireConfig, auth, subscriptionGuard, notifLimiter, async (req, res) => {
+  try {
+    const parent = await currentParent(req, res);
+    if (!parent) return;
+    const { error } = await supabase.from('notifications')
+      .update({ isread: true, updatedat: new Date().toISOString() })
+      .eq('recipientid', String(parent.id))
+      .eq('recipientrole', 'parent').eq('isread', false);
+    if (error) throw new Error(error.message);
+    return res.json({ success: true, unreadCount: 0 });
+  } catch (e) {
+    console.error('Parent notifications read-all:', e.message);
+    res.status(500).json({ success: false, message: 'Saqlanmadi.' });
+  }
+});
+
 // ---- Ota-ona Android ilovasi FCM (push) ----
 // Ilova Firebase sozlamasini shu yerdan oladi (maxfiy emas).
 // Envlar: FCM_PROJECT_ID, FCM_SENDER_ID, FCM_API_KEY va ota-ona
@@ -2774,6 +3012,8 @@ module.exports.CHAT_MAX_FILE_SIZE = CHAT_MAX_FILE_SIZE;
 module.exports.chatFileDisposition = chatFileDisposition;
 module.exports.chatIsReadBy = chatIsReadBy;
 module.exports.mergeParentFcmToken = mergeParentFcmToken;
+module.exports.parentNotif = parentNotif;
+module.exports.parentChatNotifications = parentChatNotifications;
 module.exports.parentsFcmConfig = parentsFcmConfig;
 module.exports.chatDeleteIds = chatDeleteIds;
 module.exports.chatMessageDeletable = chatMessageDeletable;
