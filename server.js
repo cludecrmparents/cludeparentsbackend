@@ -938,46 +938,107 @@ function chatSanitizeEnc(src) {
     ...(pendingFor ? { pendingFor } : {})
   };
 }
-// O'zim yuborgan pending xabarlar: qabul qiluvchi kalitlari
-// ro'yxatdan o'tgan bo'lsa birga qaytadi (rewrap uchun).
-// pendingFor xabar qabul qiluvchisiga mos kelmasa kalit berilmaydi.
-function chatPendingForSender(messages, keys, meKey) {
+// Ko'p qurilma (umumiy protokol): xabar yuborilgandan keyin
+// ro'yxatdan o'tgan qurilmada wrap yo'q — "Bu qurilmada o'qib
+// bo'lmaydi". Yechim: ikkala tomonning (yuboruvchi + qabul
+// qiluvchi) ro'yxatdagi qurilmalaridan wrapi yo'qlari "missing"
+// hisoblanadi; suhbat ishtirokchisining istalgan o'qiy oladigan
+// qurilmasi content kalitni shu qurilmalarga qayta o'raydi
+// (rewrap). Server baribir faqat shifrmatn ko'radi.
+const CHAT_PENDING_MAX = 50;
+function chatMissingWrapDevices(m, keysMap) {
+  const wrap = (m && m.enc && m.enc.wrap && typeof m.enc.wrap === 'object' &&
+    !Array.isArray(m.enc.wrap)) ? m.enc.wrap : {};
+  const parties = [...new Set([
+    chatKey(m.from.role, m.from.id), chatKey(m.to.role, m.to.id)
+  ])];
+  const missing = [];
+  for (const party of parties) {
+    const devices = (keysMap[party] && keysMap[party].devices) || {};
+    for (const [deviceId, d] of Object.entries(devices)) {
+      if (!wrap[deviceId]) {
+        missing.push({ deviceId, publicKey: d.publicKey, owner: party });
+      }
+    }
+  }
+  return missing;
+}
+// Qabul qiluvchi "o'ralgan": ro'yxatda qurilmasi bor va
+// hammasida wrap bor (pendingFor tozalash sharti).
+function chatRecipientWrapped(m, keysMap) {
+  const wrap = (m.enc && m.enc.wrap) || {};
+  const devices = (keysMap[chatKey(m.to.role, m.to.id)] &&
+    keysMap[chatKey(m.to.role, m.to.id)].devices) || {};
+  const ids = Object.keys(devices);
+  return ids.length > 0 && ids.every(id => !!wrap[id]);
+}
+// Rewrap ishlari: men ishtirokchi (yuboruvchi yoki qabul
+// qiluvchi) bo'lgan enc xabarlardan ikkala tomonning biror
+// ro'yxatdagi qurilmasida wrap yo'qlari. Job: {messageId, enc,
+// keys/devices: missing qurilmalar, pendingFor}. Cap 50.
+// recipientKeys — eski mijozlar uchun missing nusxasi.
+function chatPendingJobs(messages, keys, meKey) {
   const map = chatKeysMap({ keys });
   const out = [];
   for (const m of (messages || [])) {
-    if (!m || !m.from || !m.to || !m.enc || !m.enc.pendingFor) continue;
-    if (chatKey(m.from.role, m.from.id) !== meKey) continue;
-    const pendingFor = chatSanitizePendingFor(m.enc.pendingFor);
-    if (!pendingFor) continue;
-    const i = pendingFor.indexOf(':');
-    const recipient = { role: pendingFor.slice(0, i), id: pendingFor.slice(i + 1) };
-    let recipientKeys = [];
-    if (pendingFor === chatKey(m.to.role, m.to.id) && map[pendingFor]) {
-      recipientKeys = Object.entries(map[pendingFor].devices)
-        .map(([deviceId, d]) => ({ deviceId, publicKey: d.publicKey }));
-    }
-    out.push({ messageId: String(m.id), enc: m.enc, pendingFor, recipient, recipientKeys });
-    if (out.length >= 100) break;
+    if (!m || !m.from || !m.to || !chatIsEnc(m)) continue;
+    const fromKey = chatKey(m.from.role, m.from.id);
+    const toKey = chatKey(m.to.role, m.to.id);
+    if (meKey !== fromKey && meKey !== toKey) continue;
+    const missing = chatMissingWrapDevices(m, map);
+    if (!missing.length) continue;
+    const pendingFor = chatSanitizePendingFor(m.enc.pendingFor) || null;
+    out.push({
+      messageId: String(m.id), enc: m.enc,
+      keys: missing, devices: missing, recipientKeys: missing,
+      pendingFor,
+      recipient: { role: m.to.role, id: String(m.to.id) }
+    });
+    if (out.length >= CHAT_PENDING_MAX) break;
   }
   return out;
 }
-// Rewrap qo'llash (sof mantiq): faqat yuboruvchining o'zi,
-// wrap lar mavjudlariga qo'shiladi, pendingFor tozalanadi.
-// wrap har birida via (yuboruvchi ochiq kaliti) bo'lishi shart.
-function chatApplyRewrap(messages, messageId, meKey, rawWrap) {
+const chatPendingForSender = chatPendingJobs;
+// Rewrap qo'llash (sof mantiq): faqat suhbat ishtirokchisi
+// (yuboruvchi yoki qabul qiluvchi); wrap faqat ikkala tomonning
+// ro'yxatda bor, wrapi yo'q qurilmalariga qo'shiladi — mavjud
+// wrap ustidan yozilmaydi, begona qurilmaga o'ralmaydi.
+// Har wrapda via (o'rovchi ochiq kaliti) shart. Qabul qiluvchi
+// to'liq o'ralgach pendingFor tozalanadi. Hech narsa yetishmasa
+// already:true.
+function chatApplyRewrap(messages, messageId, meKey, rawWrap, keys) {
   const m = (messages || []).find(x => x && String(x.id) === String(messageId));
   if (!m) return { error: 'not_found' };
-  if (!m.from || chatKey(m.from.role, m.from.id) !== meKey) {
-    return { error: 'not_own' };
+  if (!m.from || !m.to) return { error: 'not_own' };
+  const fromKey = chatKey(m.from.role, m.from.id);
+  const toKey = chatKey(m.to.role, m.to.id);
+  if (meKey !== fromKey && meKey !== toKey) return { error: 'not_own' };
+  if (!chatIsEnc(m)) return { message: m, already: true };
+  const map = chatKeysMap({ keys });
+  const missing = chatMissingWrapDevices(m, map);
+  if (!missing.length) {
+    // Yetishmayotgan qurilma yo'q; pendingFor qolgan bo'lsa va
+    // qabul qiluvchi o'ralgan bo'lsa tozalab saqlaymiz.
+    if (m.enc.pendingFor && chatRecipientWrapped(m, map)) {
+      m.enc = { ...m.enc };
+      delete m.enc.pendingFor;
+      return { message: m, changed: true };
+    }
+    return { message: m, already: true };
   }
-  if (!m.enc || !m.enc.pendingFor) return { message: m, already: true };
   const wrap = chatSanitizeWrap(rawWrap);
   if (!wrap || Object.values(wrap).some(w => !w.via)) return { error: 'bad_wrap' };
+  const missingIds = new Set(missing.map(d => d.deviceId));
+  if (Object.keys(wrap).some(id => !missingIds.has(id))) {
+    return { error: 'bad_wrap' };
+  }
   const merged = { ...(m.enc.wrap || {}), ...wrap };
   if (Object.keys(merged).length > 30) return { error: 'bad_wrap' };
   m.enc = { ...m.enc, wrap: merged };
-  delete m.enc.pendingFor;
-  return { message: m };
+  if (m.enc.pendingFor && chatRecipientWrapped(m, map)) {
+    delete m.enc.pendingFor;
+  }
+  return { message: m, changed: true };
 }
 function chatIsEnc(m) {
   return !!(m && m.enc && typeof m.enc === 'object' && m.enc.v === 1);
@@ -1167,7 +1228,8 @@ async function saveChatMessages(centerId, mutate) {
     const messages = chatRawMessagesOf(fresh);
     // O'qish/yozish har safar muddati o'tganlarni tozalaydi.
     const purged = chatPurgeExpired(messages);
-    const state = { disappearing: chatDisappearingMap(oldChat) };
+    const state = { disappearing: chatDisappearingMap(oldChat),
+      keys: chatKeysMap(oldChat) };
     const result = mutate(messages, state);
     if (result === false && !purged) {
       return { messages, changed: false, disappearing: state.disappearing };
@@ -1887,10 +1949,11 @@ app.post('/api/chat/keys/list', requireConfig, auth, subscriptionGuard, chatLimi
   }
 });
 
-// Pending xabarlar: o'zim yuborgan, qabul qiluvchida kalit
-// bo'lmagani uchun yetkazilishi kutilayotgan enc xabarlar.
-// Qabul qiluvchi kaliti paydo bo'lgan bo'lsa recipientKeys bilan
-// qaytadi — mijoz rewrap qilib /api/chat/rewrap ga yuboradi.
+// Pending/rewrap ishlari: men ishtirokchi bo'lgan enc
+// xabarlardan ikkala tomonning ro'yxatdagi biror qurilmasida
+// wrap yo'qlari (keyin qo'shilgan qurilma ham) — missing
+// qurilmalar kaliti bilan qaytadi, mijoz rewrap qilib
+// /api/chat/rewrap ga yuboradi. Cap 50.
 app.post('/api/chat/pending', requireConfig, auth, subscriptionGuard, chatLimiter, async (req, res) => {
   try {
     const parent = await currentParent(req, res);
@@ -1899,7 +1962,7 @@ app.post('/api/chat/pending', requireConfig, auth, subscriptionGuard, chatLimite
     if (!data) return res.status(404).json({ success: false, message: 'Markaz topilmadi.' });
     const me = { role: 'parent', id: String(parent.id) };
     const chat = settingsOf(data.center).chat;
-    const pending = chatPendingForSender(
+    const pending = chatPendingJobs(
       chatMessagesOf(data.center), chat && chat.keys, chatKey(me.role, me.id));
     return res.json({ success: true, me, pending });
   } catch (e) {
@@ -1908,9 +1971,11 @@ app.post('/api/chat/pending', requireConfig, auth, subscriptionGuard, chatLimite
   }
 });
 
-// Rewrap: faqat xabar yuboruvchisi content kalitni qabul
-// qiluvchi qurilmalariga qayta o'rab yuboradi {messageId, wrap}.
-// Wrap lar qo'shiladi, enc.pendingFor tozalanadi.
+// Rewrap: suhbat ishtirokchisi (yuboruvchi yoki qabul
+// qiluvchi) content kalitni ikkala tomonning wrapi yo'q
+// ro'yxatdagi qurilmalariga qayta o'rab yuboradi
+// {messageId, wrap}. Mavjud wrap ustidan yozilmaydi; qabul
+// qiluvchi to'liq o'ralgach enc.pendingFor tozalanadi.
 app.post('/api/chat/rewrap', requireConfig, auth, subscriptionGuard, chatLimiter, async (req, res) => {
   try {
     const messageId = String((req.body && req.body.messageId) || '').trim();
@@ -1921,12 +1986,13 @@ app.post('/api/chat/rewrap', requireConfig, auth, subscriptionGuard, chatLimiter
     if (!parent) return;
     const meKey = chatKey('parent', parent.id);
     let result = { error: 'not_found' };
-    await saveChatMessages(String(parent._adminId || ''), (list) => {
-      result = chatApplyRewrap(list, messageId, meKey, req.body && req.body.wrap);
-      return !!(result.message && !result.already);
+    await saveChatMessages(String(parent._adminId || ''), (list, state) => {
+      result = chatApplyRewrap(list, messageId, meKey,
+        req.body && req.body.wrap, state && state.keys);
+      return !!(result.message && result.changed);
     });
     if (result.error === 'not_own') {
-      return res.status(403).json({ success: false, message: "Faqat o'z xabaringizni yetkazishingiz mumkin." });
+      return res.status(403).json({ success: false, message: "Faqat o'z suhbatingiz xabarini yetkazishingiz mumkin." });
     }
     if (result.error === 'bad_wrap') {
       return res.status(400).json({ success: false, message: 'Shifrlangan kalit noto‘g‘ri.' });
@@ -3099,6 +3165,9 @@ module.exports.chatSanitizeEnc = chatSanitizeEnc;
 module.exports.chatSanitizeWrap = chatSanitizeWrap;
 module.exports.chatSanitizePendingFor = chatSanitizePendingFor;
 module.exports.chatPendingForSender = chatPendingForSender;
+module.exports.chatPendingJobs = chatPendingJobs;
+module.exports.chatMissingWrapDevices = chatMissingWrapDevices;
+module.exports.CHAT_PENDING_MAX = CHAT_PENDING_MAX;
 module.exports.chatApplyRewrap = chatApplyRewrap;
 module.exports.chatIsEnc = chatIsEnc;
 module.exports.chatNormalizeEnc = chatNormalizeEnc;
