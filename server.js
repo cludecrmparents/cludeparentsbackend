@@ -977,9 +977,12 @@ function chatRecipientWrapped(m, keysMap) {
 // ro'yxatdagi qurilmasida wrap yo'qlari. Job: {messageId, enc,
 // keys/devices: missing qurilmalar, pendingFor}. Cap 50.
 // recipientKeys — eski mijozlar uchun missing nusxasi.
-function chatPendingJobs(messages, keys, meKey) {
+function chatPendingJobs(messages, keys, meKey, deviceId) {
   const map = chatKeysMap({ keys });
-  const out = [];
+  const myDevices = new Set(Object.keys(
+    (map[meKey] && map[meKey].devices) || {}));
+  const onlyDevice = chatDeviceIdMeta(deviceId);
+  const actionable = [], waiting = [];
   for (const m of (messages || [])) {
     if (!m || !m.from || !m.to || !chatIsEnc(m)) continue;
     const fromKey = chatKey(m.from.role, m.from.id);
@@ -987,16 +990,26 @@ function chatPendingJobs(messages, keys, meKey) {
     if (meKey !== fromKey && meKey !== toKey) continue;
     const missing = chatMissingWrapDevices(m, map);
     if (!missing.length) continue;
+    const wrap = (m.enc.wrap && typeof m.enc.wrap === 'object')
+      ? m.enc.wrap : {};
+    // Qurilma o'zini aytsa faqat shu qurilma ocha oladigan
+    // joblar: ocholmaydigan eski joblar cap ni to'sib, yangi
+    // o'z xabarini qulflangan qoldirmaydi.
+    if (onlyDevice && !wrap[onlyDevice]) continue;
     const pendingFor = chatSanitizePendingFor(m.enc.pendingFor) || null;
-    out.push({
+    const job = {
       messageId: String(m.id), enc: m.enc,
       keys: missing, devices: missing, recipientKeys: missing,
       pendingFor,
       recipient: { role: m.to.role, id: String(m.to.id) }
-    });
-    if (out.length >= CHAT_PENDING_MAX) break;
+    };
+    if (Object.keys(wrap).some(d => myDevices.has(d))) actionable.push(job);
+    else waiting.push(job);
   }
-  return out;
+  // Eng yangi avval: ko'rinib turgan suhbat birinchi ochiladi,
+  // qolganlari keyingi tekshiruvda keladi.
+  return actionable.reverse().concat(waiting.reverse())
+    .slice(0, CHAT_PENDING_MAX);
 }
 const chatPendingForSender = chatPendingJobs;
 // Rewrap qo'llash (sof mantiq): faqat suhbat ishtirokchisi
@@ -1963,7 +1976,8 @@ app.post('/api/chat/pending', requireConfig, auth, subscriptionGuard, chatLimite
     const me = { role: 'parent', id: String(parent.id) };
     const chat = settingsOf(data.center).chat;
     const pending = chatPendingJobs(
-      chatMessagesOf(data.center), chat && chat.keys, chatKey(me.role, me.id));
+      chatMessagesOf(data.center), chat && chat.keys, chatKey(me.role, me.id),
+      req.body && req.body.deviceId);
     return res.json({ success: true, me, pending });
   } catch (e) {
     console.error('Chat pending:', e.message);

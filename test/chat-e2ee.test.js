@@ -442,3 +442,30 @@ test('pending/rewrap endpointlari mavjud (404 emas; envsiz 503/401)', async () =
     await new Promise(r => server.close(r));
   }
 });
+
+test('pending: eng yangi avval, deviceId faqat ocha oladiganini beradi', () => {
+  const keys = {
+    'parent:p1': { devices: {
+      device1234: { publicKey: PUB }, device5555: { publicKey: PUB } } },
+    'teacher:t1': { devices: { device9999: { publicKey: PUB } } }
+  };
+  const list = [];
+  for (let i = 0; i < 80; i++) {
+    list.push(msg({ id: 'old' + i,
+      from: { role: 'parent', id: 'p1' },
+      to: { role: 'teacher', id: 't1' },
+      enc: enc({ wrap: { device9999: { iv: 'aXY=', ct: 'Y3Q=' } } }) }));
+  }
+  list.push(msg({ id: 'own-new',
+    from: { role: 'parent', id: 'p1' },
+    to: { role: 'teacher', id: 't1' },
+    enc: enc({ wrap: {
+      device1234: { iv: 'aXY=', ct: 'Y3Q=' },
+      device9999: { iv: 'aXY=', ct: 'Y3Q=' } } }) }));
+  const out = chatPendingJobs(list, keys, 'parent:p1', 'device1234');
+  assert.strictEqual(out.length, 1);
+  assert.strictEqual(out[0].messageId, 'own-new');
+  assert.deepStrictEqual(out[0].keys.map(d => d.deviceId), ['device5555']);
+  const all = chatPendingJobs(list, keys, 'parent:p1');
+  assert.strictEqual(all[0].messageId, 'own-new');
+});
