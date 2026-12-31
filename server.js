@@ -1220,6 +1220,22 @@ function chatMarkRead(msg, role, id) {
   }
   return changed;
 }
+// Ochilgan suhbatda o'qilgan deb belgilash kerakmi: faqat
+// suhbatdoshdan kelgan, hali to'liq readBy bo'lmagan xabar bo'lsa.
+// Kerak bo'lmasa GET poll write-navbatga kirmaydi va yuborishni
+// orqada qoldirmaydi.
+function chatThreadNeedsReadMark(list, me, other) {
+  const myKey = chatKey(me.role, me.id);
+  const otherKey = chatKey(other.role, other.id);
+  return (list || []).some(m => {
+    if (!m || chatIsSystem(m) || chatDeletedFor(m, me.role, me.id)) return false;
+    if (!m.from || !m.to) return false;
+    if (chatKey(m.to.role, m.to.id) !== myKey) return false;
+    if (chatKey(m.from.role, m.from.id) !== otherKey) return false;
+    const rb = Array.isArray(m.readBy) ? m.readBy.map(String) : [];
+    return !(rb.includes(myKey) && rb.includes(String(me.id)));
+  });
+}
 // Faqat o'zi uchun o'chirish: deletedFor ichida 'role:id' kaliti
 // bo'lsa, xabar shu ishtirokchiga ko'rinmaydi (ro'yxat, unread,
 // oxirgi xabar preview — hammasi filtrlaydi), suhbatdoshda qoladi.
@@ -1757,17 +1773,19 @@ app.get('/api/chat/contacts', requireConfig, auth, subscriptionGuard, async (req
   try {
     const parent = await currentParent(req, res);
     if (!parent) return;
-    const [data, saved, presence] = await Promise.all([
+    const [data, presence] = await Promise.all([
       chatContactsData(parent),
-      // O'qish muddati o'tganlarni JSON dan ham tozalaydi
-      // (o'zgarish bo'lmasa yozuv bo'lmaydi).
-      saveChatMessages(parent._adminId, () => false),
       fetchPresenceMap(parent._adminId)
     ]);
     if (!data) return res.status(404).json({ success: false, message: 'Markaz topilmadi.' });
     const me = chatMe(parent);
+    // Poll faqat o'qiydi: write-navbatga kirmaydi (yuborish
+    // orqada qolmaydi). Muddati o'tganlar o'qishda filtrlanadi,
+    // JSON dan tozalanishi keyingi haqiqiy yozuvda bo'ladi.
+    const messages = chatMessagesOf(data.center);
+    const disappearing = chatDisappearingMap(settingsOf(data.center).chat);
     const contacts = applyPresenceToContacts(
-      chatContactStats(data.contacts, saved.messages, me, saved.disappearing), presence);
+      chatContactStats(data.contacts, messages, me, disappearing), presence);
     return res.json({
       success: true, me, contacts,
       unreadTotal: contacts.reduce((s, c) => s + c.unread, 0)
@@ -1787,6 +1805,26 @@ app.get('/api/chat/messages', requireConfig, auth, subscriptionGuard, async (req
     const me = chatMe(ctx.parent);
     const myKey = chatKey(me.role, me.id);
     const otherKey = chatKey(role, id);
+    // Tez yo'l: o'qilgan belgilash ham, muddati o'tgan tozalash
+    // ham kerak bo'lmasa snapshot qaytadi — poll write-navbatda
+    // turib yuborishni (soat) orqada qoldirmaydi.
+    const snapshot = chatMessagesOf(ctx.center);
+    const hasExpired = chatRawMessagesOf(ctx.center).length !== snapshot.length;
+    if (!hasExpired &&
+        !chatThreadNeedsReadMark(snapshot, me, { role, id })) {
+      const thread0 = snapshot.filter(m => {
+        if (chatDeletedFor(m, me.role, me.id)) return false;
+        const a = chatKey(m.from.role, m.from.id), b = chatKey(m.to.role, m.to.id);
+        return (a === myKey && b === otherKey) || (a === otherKey && b === myKey);
+      }).sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+      const disappearing0 = chatDisappearingMap(settingsOf(ctx.center).chat);
+      const timer0 = disappearing0[chatConvKey(me.role, me.id, role, id)] || 0;
+      return res.json({
+        success: true, me, messages: thread0,
+        contact: { ...ctx.contact, disappearing: timer0 },
+        disappearing: timer0, timer: timer0
+      });
+    }
     // Ochilgan suhbatdagi kelgan xabarlar o'qilgan deb belgilanadi.
     const { messages, disappearing } = await saveChatMessages(ctx.parent._adminId, (list) => {
       let changed = false;
@@ -3149,6 +3187,7 @@ module.exports.chatValidateFile = chatValidateFile;
 module.exports.CHAT_MAX_FILE_SIZE = CHAT_MAX_FILE_SIZE;
 module.exports.chatFileDisposition = chatFileDisposition;
 module.exports.chatIsReadBy = chatIsReadBy;
+module.exports.chatThreadNeedsReadMark = chatThreadNeedsReadMark;
 module.exports.mergeParentFcmToken = mergeParentFcmToken;
 module.exports.parentNotif = parentNotif;
 module.exports.parentChatNotifications = parentChatNotifications;
