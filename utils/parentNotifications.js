@@ -1,7 +1,9 @@
 // ============================================================
 // OTA-ONA BILDIRISHNOMALARI — umumiy mantiq
 // Hodisalar (davomat, to'lov, imtihon, uy vazifasi, jurnal
-// bahosi) `notifications` jadvaliga ota-ona nomiga yoziladi:
+// bahosi; biriktirilgan o'qituvchi/xodimning davomati, maoshi
+// va jadval o'zgarishi) `notifications` jadvaliga ota-ona
+// nomiga yoziladi:
 // recipientid=parentId, recipientrole='parent',
 // type='parent_<kind>', sentby=studentId, sentbyrole='student',
 // sentbyname=farzand ismi. Qator id si deterministik UUID
@@ -125,6 +127,108 @@ function paymentEvent(row, studentName) {
   };
 }
 
+
+const ROLE_LABEL = { teacher: "O'qituvchi", staff: 'Xodim', student: "O'quvchi" };
+// Biriktirilgan o'qituvchi/xodim davomati. O'qituvchi qatori:
+// teacherid bor, studentid/staffid bo'sh (o'quvchi qatorida ham
+// teacherid turadi — u bu yerga tushmaydi). Xodim: staffid bor.
+function personAttendanceEvent(row, personName, role) {
+  if (!row || (role !== 'teacher' && role !== 'staff')) return null;
+  const studentId = String(pick(row, 'studentid', 'studentId') || '');
+  const staffId = String(pick(row, 'staffid', 'staffId') || '');
+  const teacherId = String(pick(row, 'teacherid', 'teacherId') || '');
+  const personId = role === 'staff' ? staffId : teacherId;
+  if (!personId || !row.id || studentId) return null;
+  if (role === 'teacher' && staffId) return null;
+  const status = ATT_STATUS[String(pick(row, 'status', 'attendance') || '').toLowerCase()];
+  if (!status) return null;
+  const name = String(personName || '').trim() || ROLE_LABEL[role];
+  const day = dayOf(row.date);
+  const lateTime = String(pick(row, 'latetime', 'lateTime') || '').trim();
+  const reason = String(row.reason || '').trim();
+  let severity = 'ok';
+  let message;
+  if (status === 'present') {
+    message = `${name} (${ROLE_LABEL[role].toLowerCase()}) ${day} kuni ishga keldi.`;
+  } else if (status === 'late') {
+    severity = 'warn';
+    message = `${name} (${ROLE_LABEL[role].toLowerCase()}) ${day} kuni ishga kechikib keldi` +
+      (lateTime ? ` (${lateTime})` : '') + '.' +
+      (reason ? ` Sabab: ${reason}` : '');
+  } else if (status === 'absent') {
+    severity = 'bad';
+    message = `${name} (${ROLE_LABEL[role].toLowerCase()}) ${day} kuni ishga kelmadi.` +
+      (reason ? ` Sabab: ${reason}` : '');
+  } else {
+    severity = 'warn';
+    message = `${name} (${ROLE_LABEL[role].toLowerCase()}) ${day} kuni sababli kelmadi.` +
+      (reason ? ` Sabab: ${reason}` : '');
+  }
+  return {
+    key: `att-${role === 'teacher' ? 't' : 's'}|${row.id}|${status}`,
+    kind: 'attendance', severity, title: 'Davomat', message,
+    personId, personName: name, personRole: role,
+    studentId: personId, studentName: name,
+    eventAt: isoOf(pick(row, 'updatedat', 'updatedAt', 'createdat', 'createdAt')) || dayIso(day)
+  };
+}
+
+// Maosh: o'qituvchi payments(teacher_salary), xodim
+// staffpayments. Dashboardda maosh ko'rinadi, shuning uchun
+// bildirishnoma ham ketadi. Faqat to'langanlar.
+function salaryEvent(row, personName, role) {
+  if (!row || !row.id || (role !== 'teacher' && role !== 'staff')) return null;
+  const personId = String(role === 'teacher'
+    ? pick(row, 'teacherid', 'teacherId') || ''
+    : pick(row, 'staffid', 'staffId') || '');
+  if (!personId) return null;
+  if (role === 'teacher' &&
+      String(pick(row, 'paymenttype', 'paymentType') || '').toLowerCase() !== 'teacher_salary') return null;
+  if (String(row.status || 'paid').toLowerCase() !== 'paid') return null;
+  const amount = Math.max(0, Math.round(Number(String(row.amount ?? 0).replace(/[^\d.-]/g, '')) || 0));
+  if (!amount) return null;
+  const name = String(personName || '').trim() || ROLE_LABEL[role];
+  const month = String(row.month || '').trim();
+  return {
+    key: `salary-${role === 'teacher' ? 't' : 's'}|${row.id}`,
+    kind: 'salary', severity: 'ok', title: "Maosh to'landi",
+    message: `${name} (${ROLE_LABEL[role].toLowerCase()})ga ${fmtMoney(amount)} maosh to'landi` +
+      (month ? ` (${month})` : '') + '.',
+    personId, personName: name, personRole: role,
+    studentId: personId, studentName: name,
+    eventAt: isoOf(pick(row, 'paidat', 'paidAt', 'createdat', 'createdAt'))
+  };
+}
+
+// Jadval imzosi: tartibga bog'liq bo'lmagan barqaror hash.
+// CRM kuzatuvchisi oldingi imzo bilan solishtiradi — o'zgarsa
+// "Jadval o'zgardi" bildirishnomasi chiqadi.
+function stableStringify(v) {
+  if (Array.isArray(v)) return '[' + v.map(stableStringify).sort().join(',') + ']';
+  if (v && typeof v === 'object') {
+    return '{' + Object.keys(v).sort()
+      .map(k => JSON.stringify(k) + ':' + stableStringify(v[k])).join(',') + '}';
+  }
+  return JSON.stringify(v === undefined ? null : v);
+}
+function scheduleSignature(value) {
+  return crypto.createHash('sha256').update(stableStringify(value ?? null))
+    .digest('hex').slice(0, 16);
+}
+function scheduleEvent(personId, personName, role, signature) {
+  const pid = String(personId || '');
+  if (!pid || !signature || (role !== 'teacher' && role !== 'staff')) return null;
+  const name = String(personName || '').trim() || ROLE_LABEL[role];
+  return {
+    key: `sched-${role === 'teacher' ? 't' : 's'}|${pid}|${signature}`,
+    kind: 'schedule', severity: 'warn', title: "Jadval o'zgardi",
+    message: `${name} (${ROLE_LABEL[role].toLowerCase()})ning ish jadvali o'zgardi.`,
+    personId: pid, personName: name, personRole: role,
+    studentId: pid, studentName: name,
+    eventAt: new Date().toISOString()
+  };
+}
+
 function gradeSeverity(grade, percent) {
   const g = Number(grade);
   if ([2, 3, 4, 5].includes(g)) return g >= 4 ? 'ok' : g === 3 ? 'warn' : 'bad';
@@ -230,15 +334,19 @@ function settingsEvents(centerOrSettings, studentId, studentName) {
   ];
 }
 
-// Shu farzandga biriktirilgan ota-onalar (settings.parents).
-function linkedParentIds(centerOrSettings, studentId) {
-  const sid = String(studentId || '');
+// Shu odamga (student/teacher/staff) biriktirilgan ota-onalar.
+function linkedParentIdsFor(centerOrSettings, type, personId) {
+  const pid = String(personId || '');
+  if (!pid || !['student', 'teacher', 'staff'].includes(type)) return [];
   const list = asSettings(centerOrSettings).parents;
   return (Array.isArray(list) ? list : [])
     .filter(p => p && typeof p === 'object' && p.id &&
       Array.isArray(p.links) &&
-      p.links.some(l => l && l.type === 'student' && String(l.id) === sid))
+      p.links.some(l => l && l.type === type && String(l.id) === pid))
     .map(p => String(p.id));
+}
+function linkedParentIds(centerOrSettings, studentId) {
+  return linkedParentIdsFor(centerOrSettings, 'student', studentId);
 }
 
 // Hodisadan notifications jadvali qatori. createdat = yozilgan
@@ -252,9 +360,10 @@ function notificationRow(parentId, event, opts) {
     id: parentNotifId(parentId, event.key),
     recipientid: String(parentId),
     recipientrole: 'parent',
-    sentby: String(event.studentId || ''),
-    sentbyname: String(event.studentName || '').slice(0, 200),
-    sentbyrole: 'student',
+    sentby: String(event.personId || event.studentId || ''),
+    sentbyname: String(event.personName || event.studentName || '').slice(0, 200),
+    sentbyrole: ['teacher', 'staff'].includes(event.personRole)
+      ? event.personRole : 'student',
     title: String(event.title || 'Bildirishnoma').slice(0, 200),
     message: String(event.message || '').slice(0, 500),
     type: 'parent_' + event.kind,
@@ -297,7 +406,8 @@ function severityFromText(kind, message) {
 
 module.exports = {
   parentNotifId, attendanceEvent, paymentEvent,
+  personAttendanceEvent, salaryEvent, scheduleEvent, scheduleSignature,
   examEvents, homeworkEvents, journalEvents, settingsEvents,
-  linkedParentIds, notificationRow, backlogIsRead,
+  linkedParentIds, linkedParentIdsFor, notificationRow, backlogIsRead,
   severityFromText, gradeSeverity, BACKLOG_READ_MS
 };

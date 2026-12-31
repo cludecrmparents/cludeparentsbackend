@@ -141,3 +141,49 @@ test('notifications endpointlari tokensiz 401', async () => {
     }
   } finally { srv.close(); }
 });
+
+test('personAttendanceEvent/salaryEvent: o‘qituvchi/xodim, aralash qatorlar yo‘q', () => {
+  const t = m.personAttendanceEvent(
+    { id: 'a9', teacherid: 't1', status: 'kelmadi', date: '2026-12-31' }, 'Dilnoza', 'teacher');
+  assert.equal(t.key, 'att-t|a9|absent');
+  assert.equal(t.severity, 'bad');
+  assert.equal(t.personRole, 'teacher');
+  assert.match(t.message, /ishga kelmadi/);
+  // O'quvchi qatori (studentid bor) o'qituvchi davomati emas.
+  assert.equal(m.personAttendanceEvent(
+    { id: 'a10', teacherid: 't1', studentid: 's1', status: 'keldi' }, 'X', 'teacher'), null);
+  const st = m.personAttendanceEvent(
+    { id: 'a11', staffid: 'st1', status: 'kechikdi', date: '2026-12-31', latetime: '09:20' }, 'Jasur', 'staff');
+  assert.equal(st.key, 'att-s|a11|late');
+  assert.equal(st.severity, 'warn');
+  const sal = m.salaryEvent(
+    { id: 'p9', teacherid: 't1', paymenttype: 'teacher_salary', status: 'paid', amount: 3000000, month: '2026-12' }, 'Dilnoza', 'teacher');
+  assert.equal(sal.kind, 'salary');
+  assert.match(sal.message, /maosh to'landi/);
+  assert.equal(m.salaryEvent(
+    { id: 'p10', teacherid: 't1', paymenttype: 'teacher_salary', status: 'pending', amount: 5 }, 'D', 'teacher'), null);
+  assert.equal(m.salaryEvent(
+    { id: 'p11', staffid: 'st1', status: 'paid', amount: 0 }, 'J', 'staff'), null);
+  const row = m.notificationRow('par1', sal, {});
+  assert.equal(row.sentbyrole, 'teacher');
+  assert.equal(row.sentby, 't1');
+  assert.equal(row.type, 'parent_salary');
+});
+
+test('linkedParentIdsFor + schedule imzo/hodisa', () => {
+  const settings2 = { parents: [
+    { id: 'parT', links: [{ type: 'teacher', id: 't1' }] },
+    { id: 'parS', links: [{ type: 'staff', id: 't1' }] }
+  ] };
+  assert.deepEqual(m.linkedParentIdsFor(settings2, 'teacher', 't1'), ['parT']);
+  assert.deepEqual(m.linkedParentIdsFor(settings2, 'staff', 't1'), ['parS']);
+  assert.deepEqual(m.linkedParentIdsFor(settings2, 'student', 't1'), []);
+  const sig1 = m.scheduleSignature([{ day: 'Mon', startTime: '09:00' }]);
+  const sig2 = m.scheduleSignature([{ startTime: '09:00', day: 'Mon' }]);
+  const sig3 = m.scheduleSignature([{ day: 'Mon', startTime: '10:00' }]);
+  assert.equal(sig1, sig2);
+  assert.notEqual(sig1, sig3);
+  const ev = m.scheduleEvent('t1', 'Dilnoza', 'teacher', sig3);
+  assert.equal(ev.kind, 'schedule');
+  assert.equal(ev.key, 'sched-t|t1|' + sig3);
+});

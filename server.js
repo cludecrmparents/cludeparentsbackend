@@ -2700,10 +2700,36 @@ app.post('/api/chat/messages/delete', requireConfig, auth, subscriptionGuard, ch
 // (o'qish holati chatning o'zida), qarz/keyingi to'lov
 // eslatmalari ham jonli — ular unread hisobiga kirmaydi.
 const NOTIF_WINDOW_MS = 60 * 24 * 60 * 60 * 1000;
-async function deriveParentEvents(parent, students, center) {
+async function deriveParentEvents(parent, linked, center) {
   const adminId = String(parent._adminId || '');
   const since = Date.now() - NOTIF_WINDOW_MS;
   const events = [];
+  const students = linked.students || [];
+  // Biriktirilgan o'qituvchi/xodim: davomat + maosh ham
+  // bildirishnoma bo'ladi (jadval o'zgarishini CRM kuzatuvchisi
+  // yozadi — tarix yo'q, bu yerda chiqarib bo'lmaydi).
+  for (const [people, role] of [[linked.teachers || [], 'teacher'], [linked.staff || [], 'staff']]) {
+    for (const person of people) {
+      const pid = idOf(person);
+      const name = pick(person, 'fullname', 'fullName') || '';
+      const [attendances, salaryRows] = await Promise.all([
+        rows('attendances', q => q.eq(role === 'teacher' ? 'teacherid' : 'staffid', pid)).catch(() => []),
+        role === 'teacher'
+          ? rows('payments', q => q.eq('teacherid', pid)).catch(() => [])
+          : rows('staffpayments', q => q.eq('staffid', pid)).catch(() => [])
+      ]);
+      for (const a of attendances) {
+        if (String(adminOf(a) || adminId) !== adminId) continue;
+        const ev = parentNotif.personAttendanceEvent(a, name, role);
+        if (ev) events.push(ev);
+      }
+      for (const r of salaryRows) {
+        if (String(adminOf(r) || adminId) !== adminId) continue;
+        const ev = parentNotif.salaryEvent(r, name, role);
+        if (ev) events.push(ev);
+      }
+    }
+  }
   for (const student of students) {
     const sid = idOf(student);
     const name = pick(student, 'fullname', 'fullName') || '';
@@ -2812,9 +2838,13 @@ app.get('/api/parent/notifications', requireConfig, auth, subscriptionGuard, not
     const linked = await linkedPeople(parent);
     const center = await one('admincustomers', parent._adminId);
     if (!center) return res.status(404).json({ success: false, message: 'Markaz topilmadi.' });
-    const studentIds = new Set(linked.students.map(idOf));
+    const linkedKeys = new Set([
+      ...linked.students.map(x => 'student|' + idOf(x)),
+      ...linked.teachers.map(x => 'teacher|' + idOf(x)),
+      ...linked.staff.map(x => 'staff|' + idOf(x))
+    ]);
     const [events, reminders, stored] = await Promise.all([
-      deriveParentEvents(parent, linked.students, center),
+      deriveParentEvents(parent, linked, center),
       parentReminders(parent, linked.students),
       rows('notifications', q => q.eq('recipientid', String(parent.id))
         .eq('recipientrole', 'parent')).catch(() => [])
@@ -2823,8 +2853,9 @@ app.get('/api/parent/notifications', requireConfig, auth, subscriptionGuard, not
     const byId = new Map();
     for (const r of stored) {
       if (r.isactive === false) continue;
-      // Biriktirish olib tashlangan farzand yozuvi chiqmaydi.
-      if (!studentIds.has(String(r.sentby || ''))) continue;
+      // Biriktirish olib tashlangan odam yozuvi chiqmaydi.
+      const sentRole = ['teacher', 'staff'].includes(r.sentbyrole) ? r.sentbyrole : 'student';
+      if (!linkedKeys.has(sentRole + '|' + String(r.sentby || ''))) continue;
       byId.set(String(r.id), r);
     }
     const hasBaseline = byId.size > 0;
@@ -2861,6 +2892,8 @@ app.get('/api/parent/notifications', requireConfig, auth, subscriptionGuard, not
         severity: (ev && ev.severity) || parentNotif.severityFromText(kind, r.message),
         title: r.title || 'Bildirishnoma', message: r.message || '',
         studentId: String(r.sentby || ''), studentName: r.sentbyname || '',
+        personId: String(r.sentby || ''), personName: r.sentbyname || '',
+        personRole: ['teacher', 'staff'].includes(r.sentbyrole) ? r.sentbyrole : 'student',
         eventAt: (ev && ev.eventAt) || r.createdat || null,
         isRead: r.isread === true
       };
