@@ -469,3 +469,42 @@ test('pending: eng yangi avval, deviceId faqat ocha oladiganini beradi', () => {
   const all = chatPendingJobs(list, keys, 'parent:p1');
   assert.strictEqual(all[0].messageId, 'own-new');
 });
+
+test('ovoz/fayl multi-device: pending job + rewrap file/voice saqlanadi', () => {
+  // Ota-ona ovoz yuborgan, o'z ikkinchi qurilmasi keyin qo'shilgan:
+  // job chiqadi, rewrap wrap qo'shadi, fayl/ovoz meta buzilmaydi,
+  // pendingFor tozalanadi — yangi qurilma ochib ijro eta oladi.
+  let keys = chatRegisterKey({}, 'parent', 'p1', 'device1234', PUB);
+  keys = chatRegisterKey(keys, 'parent', 'p1', 'device5678', PUB);
+  keys = chatRegisterKey(keys, 'teacher', 't1', 'teacherdev1', PUB);
+  const voice = { duration: 3.2, peaks: Array(48).fill(50) };
+  const m = msg({
+    id: 'm-voice-1',
+    from: { role: 'parent', id: 'p1', name: 'Ota Ona' },
+    to: { role: 'teacher', id: 't1', name: 'Ustoz' },
+    voice,
+    file: { url: 'https://r2.test/chat/voice.bin', name: 'e2ee.bin',
+      type: 'audio/webm', size: 4321, voice },
+    enc: enc({ pendingFor: 'teacher:t1' })
+  });
+  const jobs = chatPendingJobs([m], keys, 'parent:p1', 'device1234');
+  assert.strictEqual(jobs.length, 1);
+  const missingIds = jobs[0].keys.map(k => k.deviceId).sort();
+  assert.deepStrictEqual(missingIds, ['device5678', 'teacherdev1']);
+  const wrap = {
+    device5678: { iv: 'aXYxMjM0NTY3ODkw', ct: 'd3JhcHBlZA==', via: PUB },
+    teacherdev1: { iv: 'aXYxMjM0NTY3ODkw', ct: 'd3JhcHBlZA==', via: PUB }
+  };
+  const res = chatApplyRewrap([m], 'm-voice-1', 'parent:p1', wrap, keys);
+  assert.strictEqual(res.changed, true);
+  assert.ok(m.enc.wrap.device5678.via, 'yangi qurilma wrapi via bilan');
+  assert.ok(m.enc.wrap.teacherdev1.via, 'qabul qiluvchi wrapi via bilan');
+  assert.strictEqual(m.enc.pendingFor, undefined, 'pendingFor tozalandi');
+  assert.strictEqual(m.file.url, 'https://r2.test/chat/voice.bin');
+  assert.strictEqual(m.file.type, 'audio/webm');
+  assert.deepStrictEqual(m.voice, voice);
+  assert.deepStrictEqual(m.file.voice, voice);
+  // Hammasi o'ralgach job qolmaydi.
+  assert.strictEqual(
+    chatPendingJobs([m], keys, 'parent:p1', 'device1234').length, 0);
+});
