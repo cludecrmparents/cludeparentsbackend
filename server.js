@@ -14,6 +14,7 @@ const { getBuildInfo } = require('./utils/buildInfo');
 const journalSvc = require('./utils/journal');
 const homeworkSvc = require('./utils/homework');
 const parentNotif = require('./utils/parentNotifications');
+const rankingSvc = require('./utils/ranking');
 
 const app = express();
 const PORT = process.env.PORT || 5002;
@@ -95,6 +96,23 @@ async function rowsAll(table) {
     if (error) throw error;
     out.push(...(data || []));
     if (!data || data.length < 1000) return out;
+  }
+}
+// Bitta markaz qatorlari sahifalab (1000 chegarasisiz): reyting
+// uchun davomat/o'quvchilar to'liq kerak. Egress keshi GET larni
+// ushlab turadi; ustun bo'lmasa butun jadvaldan filtrlanadi.
+async function rowsAllByAdmin(table, adminId) {
+  try {
+    const out = [];
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await supabase.from(table).select('*')
+        .eq('admincustomerid', String(adminId)).range(from, from + 999);
+      if (error) throw error;
+      out.push(...(data || []));
+      if (!data || data.length < 1000) return out;
+    }
+  } catch {
+    return (await rowsAll(table)).filter(r => String(adminOf(r) || '') === String(adminId));
   }
 }
 async function one(table, id) {
@@ -704,6 +722,54 @@ app.get('/api/parent/homework/:studentId', requireConfig, auth, subscriptionGuar
     });
   } catch (e) {
     console.error('Parent homework:', e.message);
+    res.status(500).json({ success: false, message: 'Ma’lumot yuklanmadi.' });
+  }
+});
+
+// Reyting: faqat biriktirilgan farzand uchun, uning markazi va
+// guruhlari bo'yicha. Biriktirilmagan childId rad etiladi (404) —
+// boshqa bolaning o'rni ham, markazi ham chiqmaydi. Qatorlarda
+// faqat ism/rasm/guruh/ball bor: telefon, javoblar yo'q.
+const rankingLimiter = rateLimit({ windowMs: 60 * 1000, max: 60, standardHeaders: true, legacyHeaders: false,
+  message: { success: false, message: 'Juda tez yuboryapsiz. Biroz kuting.' } });
+app.get(['/api/parent/ranking', '/api/parents/ranking'], requireConfig, auth, subscriptionGuard, rankingLimiter, async (req, res) => {
+  try {
+    const parent = await currentParent(req, res);
+    if (!parent) return;
+    const linked = await linkedPeople(parent);
+    const wanted = String(req.query.childId || '');
+    const child = wanted
+      ? linked.students.find(s => idOf(s) === wanted)
+      : linked.students[0];
+    if (wanted && !child) {
+      return res.status(404).json({ success: false, message: 'Farzand topilmadi.' });
+    }
+    if (!child) {
+      return res.json({ success: true, child: null, center: [], groups: [] });
+    }
+    const adminId = String(parent._adminId);
+    const [center, students, groups, attendances] = await Promise.all([
+      one('admincustomers', adminId),
+      rowsAllByAdmin('students', adminId),
+      rowsAllByAdmin('groups', adminId),
+      rowsAllByAdmin('attendances', adminId)
+    ]);
+    const ranking = rankingSvc.buildRanking({
+      center, centerId: adminId, students, groups, attendances
+    });
+    const childGroupIds = new Set(groups
+      .filter(g => rankingSvc.isGroupMember(child, g)).map(idOf));
+    return res.json({
+      success: true,
+      child: {
+        studentId: idOf(child),
+        fullName: pick(child, 'fullname', 'fullName') || ''
+      },
+      center: ranking.center,
+      groups: ranking.groups.filter(g => childGroupIds.has(g.id))
+    });
+  } catch (e) {
+    console.error('Parent ranking:', e.message);
     res.status(500).json({ success: false, message: 'Ma’lumot yuklanmadi.' });
   }
 });
@@ -3274,3 +3340,4 @@ module.exports.studentJournal = studentJournal;
 module.exports.journalSvc = journalSvc;
 module.exports.childHomework = childHomework;
 module.exports.homeworkSvc = homeworkSvc;
+module.exports.rankingSvc = rankingSvc;
