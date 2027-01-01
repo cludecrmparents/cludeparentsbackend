@@ -1,9 +1,11 @@
 // ============================================================
 // REYTING (guruh + markaz) — umumiy mantiq, barcha panellarda
-// bir xil formula. Ball 0..1000:
-//   Imtihon 40, Uy vazifasi 25, Jurnal 15, Davomat 10, Tanga 10.
-// Ma'lumot yo'q qism hisobga olinmaydi (vaznlar qayta
-// taqsimlanadi); Tanga qismi doim bor (0 bo'lsa ham).
+// bir xil formula. Ball CHEKSIZ yig'iladi (yuqori chegara yo'q):
+//   har bir baholangan imtihon foizi (0..100) qo'shiladi
+// + har bir baholangan uy vazifasi foizi qo'shiladi
+// + har bir jurnal bahosi x10
+// + har bir keldi/kechikdi davomat 10 ball (sababli/kelmadi 0)
+// + topilgan tangalar jami.
 // Tanga: sarflangani emas, TOPILGANI hisoblanadi — Marketda
 // sarflash reytingni pasaytirmaydi.
 // Ma'lumot markaz qatoridagi telegramsettings JSON dan:
@@ -12,8 +14,8 @@
 // javobga umuman kirmaydi.
 // ============================================================
 
-const WEIGHTS = { exam: 40, homework: 25, journal: 15, attendance: 10, coin: 10 };
-const COIN_CAP = 500;
+const JOURNAL_POINT = 10; // jurnal bahosi shu songa ko'paytiriladi
+const ATTENDANCE_POINT = 10; // har bir keldi/kechikdi uchun ball
 
 function pick(obj, ...names) {
   if (!obj) return undefined;
@@ -39,7 +41,7 @@ function settingsOf(center) {
 }
 
 // Davomat holati (paneldagi mavjud yozuvlar): keldi/kechikdi —
-// kelgan, sababli — maxrajdan chiqadi, kelmadi — qarshi.
+// 10 ball, sababli/kelmadi — 0 ball.
 function attStatusOf(row) {
   const s = String(pick(row, 'status', 'state', 'attendanceStatus') || '').trim().toLowerCase();
   if (['keldi', 'present', 'kechikdi', 'late'].includes(s)) return 'present';
@@ -74,7 +76,7 @@ function avg(list) {
   return list.length ? list.reduce((a, b) => a + b, 0) / list.length : null;
 }
 
-// Bitta o'quvchining tarkibiy qismlari (har biri 0..100 yoki null).
+// Bitta o'quvchining tarkibiy qismlari: komponent ballari + ma'lumot foizlari.
 function componentsOf(sid, student, settings, attRows) {
   // Imtihon: scores[sid] bor va maxScore>0 bo'lganlar foizi.
   const examPercents = [];
@@ -109,12 +111,13 @@ function componentsOf(sid, student, settings, attRows) {
     grades.push(g);
   }
   const journalAvgRaw = avg(grades);
-  // Davomat: sababli maxrajdan chiqadi.
-  let present = 0, absent = 0;
+  // Davomat: har bir keldi/kechikdi 10 ball; sababli/kelmadi 0.
+  let present = 0, absent = 0, excused = 0;
   for (const row of attRows || []) {
     const st = attStatusOf(row);
     if (st === 'present') present += 1;
     else if (st === 'absent') absent += 1;
+    else if (st === 'excused') excused += 1;
   }
   const attDenominator = present + absent;
   // Tanga: topilgani (musbat yozuvlar yig'indisi). Tarix umuman
@@ -125,30 +128,29 @@ function componentsOf(sid, student, settings, attRows) {
   const coinEarned = coinHistory.length
     ? Math.round(coinHistory.reduce((s, h) => s + Math.max(0, num(h.amount)), 0))
     : coinBalance;
-  const coinPercent = Math.min(coinEarned, COIN_CAP) / COIN_CAP * 100;
 
+  // Komponent ballari butun songa yaxlitlanadi; yakuniy ball
+  // ularning yig'indisiga aniq teng (scoreOf).
   return {
+    examPoints: Math.round(examPercents.reduce((a, b) => a + b, 0)),
+    homeworkPoints: Math.round(hwPercents.reduce((a, b) => a + b, 0)),
+    journalPoints: grades.reduce((a, b) => a + b, 0) * JOURNAL_POINT,
+    attendancePoints: present * ATTENDANCE_POINT,
+    coinPoints: Math.round(coinEarned),
     examPercent: avg(examPercents), examCount: examPercents.length,
     homeworkPercent: avg(hwPercents), homeworkCount: hwPercents.length,
     journalPercent: journalAvgRaw === null ? null : journalAvgRaw / 5 * 100,
     journalAvg: journalAvgRaw, journalCount: grades.length,
     attendancePercent: attDenominator ? present / attDenominator * 100 : null,
-    attendanceCount: attDenominator,
-    coinPercent, coinEarned, coinBalance
+    attendanceCount: present + absent + excused,
+    presentCount: present,
+    coinEarned, coinBalance
   };
 }
 
 function scoreOf(c) {
-  const parts = [
-    [c.examPercent, WEIGHTS.exam],
-    [c.homeworkPercent, WEIGHTS.homework],
-    [c.journalPercent, WEIGHTS.journal],
-    [c.attendancePercent, WEIGHTS.attendance],
-    [c.coinPercent, WEIGHTS.coin] // doim bor
-  ].filter(([v]) => v !== null && v !== undefined);
-  const weightSum = parts.reduce((s, [, w]) => s + w, 0);
-  const weighted = parts.reduce((s, [v, w]) => s + v * w, 0) / weightSum;
-  return Math.round(weighted * 10);
+  return c.examPoints + c.homeworkPoints + c.journalPoints +
+    c.attendancePoints + c.coinPoints;
 }
 
 function sortRows(rows) {
@@ -213,8 +215,13 @@ function buildRanking(input) {
       avatar: typeof s.avatar === 'string' && s.avatar ? s.avatar : null,
       groupNames,
       score: scoreOf(c),
-      _exam: c.examPercent, _att: c.attendancePercent,
+      _exam: c.examPoints, _att: c.attendancePoints,
       breakdown: {
+        examPoints: c.examPoints,
+        homeworkPoints: c.homeworkPoints,
+        journalPoints: c.journalPoints,
+        attendancePoints: c.attendancePoints,
+        coinPoints: c.coinPoints,
         examPercent: c.examPercent === null ? null : round1(c.examPercent),
         examCount: c.examCount,
         homeworkPercent: c.homeworkPercent === null ? null : round1(c.homeworkPercent),
@@ -223,6 +230,7 @@ function buildRanking(input) {
         journalCount: c.journalCount,
         attendancePercent: c.attendancePercent === null ? null : round1(c.attendancePercent),
         attendanceCount: c.attendanceCount,
+        presentCount: c.presentCount,
         coinEarned: c.coinEarned,
         coinBalance: c.coinBalance
       }
@@ -242,4 +250,4 @@ function buildRanking(input) {
   };
 }
 
-module.exports = { buildRanking, attStatusOf, isActiveStudent, isGroupMember, WEIGHTS };
+module.exports = { buildRanking, attStatusOf, isActiveStudent, isGroupMember, JOURNAL_POINT, ATTENDANCE_POINT };

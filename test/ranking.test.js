@@ -17,7 +17,7 @@ const build = (over) => R.buildRanking({
   ...(over || {})
 });
 
-test('vaznlar va qayta taqsimlash: faqat imtihon + tanga', () => {
+test('cheksiz yig\'indi: imtihon + davomat + tanga', () => {
   const out = build({
     center: centerWith({
       exams: [{ id: 'e1', maxScore: 100, scores: { s1: 80 } }],
@@ -29,15 +29,21 @@ test('vaznlar va qayta taqsimlash: faqat imtihon + tanga', () => {
     ]
   });
   const row = out.center[0];
-  // exam 80 (40), davomat 100 (10), tanga 20 (10): 4400/60*10 = 733
-  assert.equal(row.score, 733);
+  // imtihon 80 + davomat 1x10 + tanga 100 = 190 (sababli 0)
+  assert.equal(row.score, 190);
+  assert.deepEqual(
+    [row.breakdown.examPoints, row.breakdown.homeworkPoints,
+     row.breakdown.journalPoints, row.breakdown.attendancePoints,
+     row.breakdown.coinPoints],
+    [80, 0, 0, 10, 100]);
   assert.equal(row.rank, 1);
   assert.deepEqual(row.groupNames, ['Ingliz A']);
   assert.equal(row.breakdown.examPercent, 80);
   assert.equal(row.breakdown.homeworkPercent, null);
   assert.equal(row.breakdown.journalAvg, null);
   assert.equal(row.breakdown.attendancePercent, 100);
-  assert.equal(row.breakdown.attendanceCount, 1); // sababli maxrajda yo'q
+  assert.equal(row.breakdown.attendanceCount, 2);
+  assert.equal(row.breakdown.presentCount, 1);
   assert.equal(out.groups[0].rows[0].studentId, 's1');
 });
 
@@ -78,10 +84,16 @@ test('to‘liq formula: imtihon/uy vazifasi/jurnal/davomat/tanga', () => {
   assert.equal(b.journalAvg, 4.5);
   assert.equal(b.journalCount, 2);
   assert.equal(b.attendancePercent, 66.7);
-  assert.equal(b.attendanceCount, 3);
+  assert.equal(b.attendanceCount, 5);
+  assert.equal(b.presentCount, 2);
   assert.equal(b.coinEarned, 250);
-  // 90*40 + 80*25 + 90*15 + 66.67*10 + 50*10 = 8116.7 /100*10 = 812
-  assert.equal(out.center[0].score, 812);
+  // imtihon 80+100 + uy vazifasi 60+100 + jurnal (5+4)x10
+  // + davomat 2x10 + tanga 250 = 700
+  assert.deepEqual(
+    [b.examPoints, b.homeworkPoints, b.journalPoints,
+     b.attendancePoints, b.coinPoints],
+    [180, 160, 90, 20, 250]);
+  assert.equal(out.center[0].score, 700);
 });
 
 test('tanga: sarflash reytingni pasaytirmaydi, tarixsiz balans olinadi', () => {
@@ -94,14 +106,14 @@ test('tanga: sarflash reytingni pasaytirmaydi, tarixsiz balans olinadi', () => {
   }).center[0];
   assert.equal(spent.breakdown.coinEarned, 200);
   assert.equal(spent.breakdown.coinBalance, 30);
-  assert.equal(spent.score, 400); // faqat tanga: 200/500*100*10
+  assert.equal(spent.score, 200); // faqat topilgan tanga
 
   const noHistory = build({ students: [student({ totalxp: 125 })] }).center[0];
   assert.equal(noHistory.breakdown.coinEarned, 125);
-  assert.equal(noHistory.score, 250);
+  assert.equal(noHistory.score, 125);
 
-  const capped = build({ students: [student({ totalxp: 900 })] }).center[0];
-  assert.equal(capped.score, 1000); // 500 cap
+  const big = build({ students: [student({ totalxp: 5000 })] }).center[0];
+  assert.equal(big.score, 5000); // chegara yo'q
 
   const fresh = build({}).center[0];
   assert.equal(fresh.score, 0);
@@ -138,15 +150,15 @@ test('teng ballda tartib: imtihon, davomat, ism; guruh o‘rni alohida', () => {
     center: centerWith({
       exams: [{ id: 'e1', maxScore: 100, scores: { s1: 50, s2: 100, s3: 100 } }],
       coinHistory: [
-        { studentId: 's1', amount: 500 }, { studentId: 's2', amount: 0 },
+        { studentId: 's1', amount: 50 }, { studentId: 's2', amount: 0 },
         { studentId: 's3', amount: 0 }
       ]
     })
   });
-  // s1: (50*40+100*10)/50*10=600; s2/s3: (100*40+0)/50*10=800,
+  // Hammasi 100 ball; imtihon balli yuqori (100) oldinda,
   // tengda ism bo'yicha Anvar oldin.
-  assert.deepEqual(out.center.map(r => [r.rank, r.studentId]),
-    [[1, 's2'], [2, 's3'], [3, 's1']]);
+  assert.deepEqual(out.center.map(r => [r.rank, r.studentId, r.score]),
+    [[1, 's2', 100], [2, 's3', 100], [3, 's1', 100]]);
   assert.deepEqual(out.groups[0].rows.map(r => [r.rank, r.studentId]),
     [[1, 's2'], [2, 's1']]);
   assert.deepEqual(out.center[1].groupNames, []);
