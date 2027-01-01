@@ -8,6 +8,8 @@ const crypto = require('crypto');
 const multer = require('multer');
 const rateLimit = require('express-rate-limit');
 const { createClient } = require('@supabase/supabase-js');
+const compression = require('compression');
+const { makeCachedFetch, getCacheStats } = require('./utils/supabaseCache');
 const { getBuildInfo } = require('./utils/buildInfo');
 const journalSvc = require('./utils/journal');
 const homeworkSvc = require('./utils/homework');
@@ -17,11 +19,12 @@ const app = express();
 const PORT = process.env.PORT || 5002;
 const JWT_SECRET = process.env.JWT_SECRET;
 const supabase = (process.env.SUPABASE_URL && process.env.SUPABASE_SECRET_KEY)
-  ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SECRET_KEY, { auth: { persistSession: false } })
+  ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SECRET_KEY, { auth: { persistSession: false }, global: { fetch: makeCachedFetch() } })
   : null;
 
 app.set('trust proxy', 1);
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
+app.use(compression());
 const ALLOWED_ORIGIN = 'https://cludecrmparents.pages.dev';
 // /health CORS cheklovidan oldin: Admin Main diagnostikasi boshqa
 // domendan o'qiydi. Maxfiy narsa yo'q — faqat holat/versiya/vaqt.
@@ -29,7 +32,7 @@ app.get('/health', (req, res) => {
   res.set('Access-Control-Allow-Origin', '*');
   res.set('Cache-Control', 'no-store');
   const build = getBuildInfo();
-  res.json({ success: true, status: 'ok', version: build.version, startedAt: build.startedAt, uptime: process.uptime(), configured: configured(), r2: r2Configured(), time: new Date().toISOString() });
+  res.json({ success: true, status: 'ok', version: build.version, startedAt: build.startedAt, uptime: process.uptime(), configured: configured(), supabaseCache: getCacheStats(), r2: r2Configured(), time: new Date().toISOString() });
 });
 app.use(cors({
   origin(origin, cb) {
