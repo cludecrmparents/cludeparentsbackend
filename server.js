@@ -342,6 +342,7 @@ async function childDashboard(student) {
   const att = attendances.filter(a => String(adminOf(a) || adminId) === String(adminId))
     .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
   const present = att.filter(a => ['keldi', 'present', 'kechikdi', 'late'].includes(String(a.status || '').toLowerCase())).length;
+  const attExcused = att.filter(a => ['sababli', 'excused', 'absent_reason'].includes(String(a.status || '').toLowerCase())).length;
   // Bildirishnomalar: `notifications` jadvali markaz admini uchun (undagi
   // xabarlarni ota-onaga ko'rsatish mumkin emas), shuning uchun ota-onaga
   // tegishli xabarlar shu farzandning o'z ma'lumotidan yasaladi.
@@ -393,7 +394,7 @@ async function childDashboard(student) {
     teacher: teacherOk ? { id: idOf(teacherOk), fullName: pick(teacherOk, 'fullname', 'fullName') || '', subject: teacherOk.subject || '', phone: teacherOk.phone || '', avatar: teacherOk.avatar || null } : null,
     groups: groups.map(g => ({ id: idOf(g), name: g.name || '', subject: g.subject || '', avatar: g.avatar || null, schedule: normSchedule(g.schedule).sort((a, b) => DAY_NAMES.indexOf(a.day) - DAY_NAMES.indexOf(b.day) || String(a.startTime).localeCompare(String(b.startTime))), status: g.status || 'active' })),
     attendance: {
-      total: att.length, present, percent: att.length ? Math.round(present * 100 / att.length) : 0,
+      total: att.length, present, percent: (att.length - attExcused) > 0 ? Math.round(present * 100 / (att.length - attExcused)) : 0,
       records: att.slice(0, 366).map(a => {
         const g = allGroups.find(x => idOf(x) === String(pick(a, 'groupid', 'groupId') || '') && String(adminOf(x)) === String(adminId));
         return { id: idOf(a), date: String(a.date || '').slice(0, 10), status: a.status || '', reason: a.reason || '', group: g ? (g.name || '') : '' };
@@ -451,6 +452,7 @@ async function teacherDashboard(teacher) {
   const att = attendances.filter(a => sameAdmin(a) && !pick(a, 'studentid', 'studentId') && !pick(a, 'staffid', 'staffId'))
     .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
   const present = att.filter(a => ['keldi', 'present', 'kechikdi', 'late'].includes(String(a.status || '').toLowerCase())).length;
+  const attExcused = att.filter(a => ['sababli', 'excused', 'absent_reason'].includes(String(a.status || '').toLowerCase())).length;
   // Bugungi o'quvchi davomati guruhlar bo'yicha (guruh kartasida ko'rsatish uchun).
   const todayStudentAtt = attendances.filter(a => sameAdmin(a) && pick(a, 'studentid', 'studentId') &&
     String(a.date || '').slice(0, 10) === todayStr && groupIds.includes(String(pick(a, 'groupid', 'groupId') || '')));
@@ -496,7 +498,7 @@ async function teacherDashboard(teacher) {
     lessons,
     today: { date: todayStr, day: todayDay, lessons: todayLessons },
     attendance: {
-      total: att.length, present, percent: att.length ? Math.round(present * 100 / att.length) : 0,
+      total: att.length, present, percent: (att.length - attExcused) > 0 ? Math.round(present * 100 / (att.length - attExcused)) : 0,
       records: att.slice(0, 366).map(a => ({
         id: idOf(a), date: String(a.date || '').slice(0, 10), status: a.status || '',
         reason: a.reason || '', group: groupName(pick(a, 'groupid', 'groupId'))
@@ -530,6 +532,7 @@ async function staffDashboard(staff) {
   const att = attendances.filter(sameAdmin)
     .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
   const present = att.filter(a => ['keldi', 'present', 'kechikdi', 'late'].includes(String(a.status || '').toLowerCase())).length;
+  const attExcused = att.filter(a => ['sababli', 'excused', 'absent_reason'].includes(String(a.status || '').toLowerCase())).length;
   const schedule = normSchedule(pick(staff, 'workdays', 'workDays'))
     .sort((a, b) => DAY_NAMES.indexOf(a.day) - DAY_NAMES.indexOf(b.day) ||
       String(a.startTime).localeCompare(String(b.startTime)));
@@ -547,7 +550,7 @@ async function staffDashboard(staff) {
     schedule,
     today: { date: todayStr, day: todayDay, work: schedule.filter(s => s.day === todayDay) },
     attendance: {
-      total: att.length, present, percent: att.length ? Math.round(present * 100 / att.length) : 0,
+      total: att.length, present, percent: (att.length - attExcused) > 0 ? Math.round(present * 100 / (att.length - attExcused)) : 0,
       records: att.slice(0, 366).map(a => ({
         id: idOf(a), date: String(a.date || '').slice(0, 10), status: a.status || '',
         reason: a.reason || '', group: ''
