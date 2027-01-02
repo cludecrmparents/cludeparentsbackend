@@ -2013,17 +2013,26 @@ function r2ChatKeyFromUrl(url, publicUrl, centerId) {
 // sentbyrole=role, title='presence', message='<role>:<personId>',
 // type='presence', isread=true, isactive=false, expiresat=+365 kun.
 // Heartbeat har panelda (faqat chatda emas) 25 soniyada keladi;
-// oxirgi heartbeat 150 soniyadan eski bo'lmasa odam online.
-const PRESENCE_ONLINE_MS = 150 * 1000;
+// oxirgi heartbeat 90 soniyadan eski bo'lmasa odam online.
+const PRESENCE_ONLINE_MS = 90 * 1000;
+// Offline yozuv (ilova/tab yopilganda pagehide beacon):
+// message='<role>:<id>|off:<ms>', createdat/updatedat 151s
+// orqaga suriladi — eski 150s oynali panel ham darhol offline
+// ko'radi, yangi panel lastSeen ni aniq off vaqtidan oladi va
+// online=false qiladi. Fon tabda beacon yuborilmaydi (ochiq
+// tab heartbeat bilan online qoladi); beacon yetmasa 90s
+// oyna tugagach offline bo'ladi (yashirin taymer ~60s).
+const PRESENCE_OFFLINE_BACKDATE_MS = 151 * 1000;
 function presenceId(centerId, role, personId) {
   const hex = crypto.createHash('sha256')
     .update(`presence|${centerId}|${role}|${personId}`).digest('hex');
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16),
     hex.slice(16, 20), hex.slice(20, 32)].join('-');
 }
-function presenceRow(centerId, role, personId, now) {
+function presenceRow(centerId, role, personId, now, offline) {
   const at = now || new Date();
-  const iso = at.toISOString();
+  const iso = new Date(at.getTime() -
+    (offline ? PRESENCE_OFFLINE_BACKDATE_MS : 0)).toISOString();
   return {
     id: presenceId(centerId, role, personId),
     recipientid: String(centerId),
@@ -2031,7 +2040,8 @@ function presenceRow(centerId, role, personId, now) {
     sentby: String(personId),
     sentbyrole: String(role),
     title: 'presence',
-    message: `${role}:${personId}`,
+    message: `${role}:${personId}` +
+      (offline ? `|off:${at.getTime()}` : ''),
     type: 'presence',
     isread: true,
     isactive: false,
@@ -2039,6 +2049,12 @@ function presenceRow(centerId, role, personId, now) {
     updatedat: iso,
     expiresat: new Date(at.getTime() + 365 * 24 * 60 * 60 * 1000).toISOString()
   };
+}
+function presenceOfflineAt(r) {
+  const m = String((r && r.message) || '')
+    .match(/\|off:(\d{10,16})$/);
+  const t = m ? Number(m[1]) : NaN;
+  return Number.isFinite(t) ? t : null;
 }
 // Qatorlardan "role:id" -> {online, lastSeen} xaritasi. Begona rol,
 // buzilgan sana tashlab ketiladi; bir odamga bir nechta qator bo'lsa
@@ -2055,12 +2071,16 @@ function presenceMapFromRows(list, nowMs) {
       if (!m) continue;
       role = m[1]; personId = m[2];
     }
-    const t = Date.parse(r.updatedat || r.createdat || '');
+    personId = personId.replace(/\|off:\d{10,16}$/, '');
+    if (!CHAT_ROLES.includes(role) || !personId) continue;
+    const off = presenceOfflineAt(r);
+    const t = off !== null ? off
+      : Date.parse(r.updatedat || r.createdat || '');
     if (!Number.isFinite(t)) continue;
     const key = chatKey(role, personId);
     if (map[key] && Date.parse(map[key].lastSeen) >= t) continue;
     map[key] = {
-      online: now - t <= PRESENCE_ONLINE_MS,
+      online: off === null && now - t <= PRESENCE_ONLINE_MS,
       lastSeen: new Date(t).toISOString()
     };
   }
@@ -2097,6 +2117,23 @@ app.post('/api/presence/heartbeat', requireConfig, auth, subscriptionGuard, pres
     return res.json({ success: true, online: true, lastSeen: row.updatedat });
   } catch (e) {
     console.error('Presence heartbeat:', e.message);
+    res.status(500).json({ success: false, message: 'Presence saqlanmadi.' });
+  }
+});
+// Ilova/tab yopilganda pagehide beacon (fetch keepalive):
+// darhol offline, 90s oyna kutilmaydi. Fon tabda yuborilmaydi.
+app.post('/api/presence/offline', requireConfig, auth, subscriptionGuard, presenceLimiter, async (req, res) => {
+  try {
+    const parent = await currentParent(req, res);
+    if (!parent) return;
+    const row = presenceRow(parent._adminId, 'parent', parent.id,
+      new Date(), true);
+    const { error } = await supabase.from('notifications')
+      .upsert(row, { onConflict: 'id' });
+    if (error) throw new Error(error.message);
+    return res.json({ success: true, online: false });
+  } catch (e) {
+    console.error('Presence offline:', e.message);
     res.status(500).json({ success: false, message: 'Presence saqlanmadi.' });
   }
 });
@@ -3641,6 +3678,7 @@ module.exports.presenceRow = presenceRow;
 module.exports.presenceMapFromRows = presenceMapFromRows;
 module.exports.applyPresenceToContacts = applyPresenceToContacts;
 module.exports.PRESENCE_ONLINE_MS = PRESENCE_ONLINE_MS;
+module.exports.presenceOfflineAt = presenceOfflineAt;
 module.exports.chatClientId = chatClientId;
 module.exports.chatFindByClientId = chatFindByClientId;
 module.exports.CHAT_DEDUP_HEAD_MIN = CHAT_DEDUP_HEAD_MIN;

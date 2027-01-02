@@ -47,7 +47,7 @@ test('presence qatori: protokol maydonlari aniq', () => {
   });
 });
 
-test('presence xarita: 150 soniya oynasi, lastSeen, yaroqsiz qatorlar', () => {
+test('presence xarita: 90 soniya oynasi, lastSeen, yaroqsiz qatorlar', () => {
   const now = Date.parse('2026-12-30T10:00:00.000Z');
   const row = (role, id, agoMs) => ({
     type: 'presence', sentbyrole: role, sentby: id,
@@ -135,4 +135,15 @@ test('HTTP: tokensiz heartbeat va send-file 401', async () => {
   } finally {
     await new Promise(r => srv.close(r));
   }
+});
+
+test('presence offline: beacon qatori darhol offline, lastSeen aniq', () => {
+  const now = Date.parse('2027-01-02T10:00:00.000Z');
+  const row = presenceRow('center1', 'teacher', 't1', new Date(now), true);
+  assert.equal(row.message, 'teacher:t1|off:' + now);
+  assert.equal(row.updatedat, new Date(now - 151000).toISOString());
+  const map = presenceMapFromRows([row], now + 1000);
+  assert.equal(map['teacher:t1'].online, false);
+  assert.equal(map['teacher:t1'].lastSeen, new Date(now).toISOString());
+  assert.equal(PRESENCE_ONLINE_MS, 90000);
 });

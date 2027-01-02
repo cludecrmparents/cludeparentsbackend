@@ -82,6 +82,9 @@ function tableOf(url) {
 // admincustomers keng select (telegramsettings bilan yoki *) keshlanmaydi.
 function ttlFor(table, url) {
   if (!table || NO_CACHE.has(table)) return 0;
+  // Presence (online/offline) realtime: kesh 3s kechiktirmasin.
+  if (table === 'notifications' &&
+      String(url.searchParams.get('type') || '').includes('presence')) return 0;
   if (table === 'admincustomers') {
     const select = url.searchParams.get('select') || '*';
     if (select.includes('*') || select.includes('telegramsettings')) return 0;
