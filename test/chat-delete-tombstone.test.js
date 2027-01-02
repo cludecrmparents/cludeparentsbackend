@@ -74,7 +74,7 @@ test('conditional update: updatedat sharti, 3 urinish, forEveryone alias', () =>
   assert.match(src, /attempt <= CHAT_SAVE_MAX_ATTEMPTS/);
   assert.match(src, /if \(data && data\.length\) return built\.result;/);
   // Har saqlash tombstone ni saqlaydi + filtrlaydi (save/keys/FCM)
-  assert.match(src, /const deleted = chatMergeDeletedIds\(oldDeleted, state\.deleted\);/);
+  assert.match(src, /const deleted = chatMergeDeleted\(oldDeleted, state\.deleted, Date\.now\(\)\);/);
   assert.match(src, /chatFilterTombstoned\(messages, deleted\)/);
   assert.ok((src.match(/chatFilterTombstoned\(/g) || []).length >= 4);
   // Delete route ikkala nomni ham qabul qiladi, tombstone yozadi
