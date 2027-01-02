@@ -1744,8 +1744,8 @@ function r2ChatKeyFromUrl(url, publicUrl, centerId) {
 // sentbyrole=role, title='presence', message='<role>:<personId>',
 // type='presence', isread=true, isactive=false, expiresat=+365 kun.
 // Heartbeat har panelda (faqat chatda emas) 25 soniyada keladi;
-// oxirgi heartbeat 70 soniyadan eski bo'lmasa odam online.
-const PRESENCE_ONLINE_MS = 70 * 1000;
+// oxirgi heartbeat 150 soniyadan eski bo'lmasa odam online.
+const PRESENCE_ONLINE_MS = 150 * 1000;
 function presenceId(centerId, role, personId) {
   const hex = crypto.createHash('sha256')
     .update(`presence|${centerId}|${role}|${personId}`).digest('hex');

@@ -1,6 +1,6 @@
 // Presence (online/oxirgi marta) + send-file/clientId idempotentlik.
 // Umumiy protokol: notifications qatori, deterministik UUID,
-// 70 soniya online oynasi. HTTP: tokensiz heartbeat/send-file 401.
+// 150 soniya online oynasi. HTTP: tokensiz heartbeat/send-file 401.
 process.env.SUPABASE_URL = process.env.SUPABASE_URL || 'https://example.supabase.co';
 process.env.SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY || 'test-secret';
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-jwt-secret';
@@ -47,7 +47,7 @@ test('presence qatori: protokol maydonlari aniq', () => {
   });
 });
 
-test('presence xarita: 70 soniya oynasi, lastSeen, yaroqsiz qatorlar', () => {
+test('presence xarita: 150 soniya oynasi, lastSeen, yaroqsiz qatorlar', () => {
   const now = Date.parse('2026-12-30T10:00:00.000Z');
   const row = (role, id, agoMs) => ({
     type: 'presence', sentbyrole: role, sentby: id,
