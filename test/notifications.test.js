@@ -187,3 +187,11 @@ test('linkedParentIdsFor + schedule imzo/hodisa', () => {
   assert.equal(ev.kind, 'schedule');
   assert.equal(ev.key, 'sched-t|t1|' + sig3);
 });
+
+test('Bildirishnomalar ro\'yxatiga chat kirmaydi, chatUnread qoladi', () => {
+  const fs = require('fs');
+  const src = fs.readFileSync(require('path').join(__dirname, '..', 'server.js'), 'utf8');
+  assert.match(src, /const all = \[\.\.\.reminders, \.\.\.list\]/);
+  assert.doesNotMatch(src, /const all = \[\.\.\.reminders, \.\.\.chat, \.\.\.list\]/);
+  assert.match(src, /chatUnread: chat\.reduce/);
+});

@@ -3259,7 +3259,7 @@ app.get('/api/parent/notifications', requireConfig, auth, subscriptionGuard, not
     const now = Date.now();
     const byId = new Map();
     for (const r of stored) {
-      if (r.isactive === false) continue;
+      if (r.isactive === false || r.type === 'chat_message' || r.type === 'presence') continue;
       // Biriktirish olib tashlangan odam yozuvi chiqmaydi.
       const sentRole = ['teacher', 'staff'].includes(r.sentbyrole) ? r.sentbyrole : 'student';
       if (!linkedKeys.has(sentRole + '|' + String(r.sentby || ''))) continue;
@@ -3305,8 +3305,10 @@ app.get('/api/parent/notifications', requireConfig, auth, subscriptionGuard, not
         isRead: r.isread === true
       };
     });
+    // Chat xabarlari Bildirishnomalar ro'yxatiga kirmaydi —
+    // ular Chat panelida; bu yerda faqat chat badge soni qoladi.
     const chat = parentChatNotifications(center, parent);
-    const all = [...reminders, ...chat, ...list]
+    const all = [...reminders, ...list]
       .sort((a, b) => {
         if (!!a.reminder !== !!b.reminder) return a.reminder ? -1 : 1;
         return String(b.eventAt || '').localeCompare(String(a.eventAt || ''));
