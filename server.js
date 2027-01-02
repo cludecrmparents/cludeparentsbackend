@@ -929,6 +929,13 @@ function chatVideoNoteOf(m) {
 }
 function chatNormalizeVideoNote(m) {
   if (m && typeof m === 'object') {
+    // Birinchi kadr posteri faqat E2EE payload ichida bo'ladi;
+    // plaintext poster serverda saqlanmaydi/qaytmaydi.
+    delete m.poster;
+    if (m.file && typeof m.file === 'object' && m.file.poster) {
+      m.file = { ...m.file };
+      delete m.file.poster;
+    }
     const videoNote = chatVideoNoteOf(m);
     if (videoNote) {
       m.videoNote = videoNote;
@@ -1227,11 +1234,13 @@ function chatNormalizeEnc(m) {
       m.enc = enc;
       m.text = '';
       delete m.forwardedFrom;
+      delete m.poster;
       if (m.file && typeof m.file === 'object') {
         const type = String(m.file.type || '').toLowerCase();
         m.file = { ...m.file, name: 'e2ee.bin',
           type: (type.startsWith('audio/') || type.startsWith('video/'))
             ? type : 'application/octet-stream' };
+        delete m.file.poster;
       }
     }
   }
@@ -2259,8 +2268,12 @@ async function createChatMessage(ctx, { role, id, text, file, voice, videoNote, 
     // enc bo'lsa plaintext serverga tushmaydi: text '', fayl umumiy,
     // forwardedFrom faqat payload ichida (serverda saqlanmaydi).
     text: enc ? '' : text,
-    file: enc && file ? { ...file, name: 'e2ee.bin',
-      type: (voice || videoNote) ? file.type : 'application/octet-stream' } : file,
+    // Poster plaintext saqlanmaydi: u faqat enc payload ichida.
+    file: file ? (() => { const f = { ...file }; delete f.poster;
+      if (enc) { f.name = 'e2ee.bin';
+        f.type = (voice || videoNote) ? file.type
+          : 'application/octet-stream'; }
+      return f; })() : file,
     createdAt: new Date().toISOString(),
     ...(enc ? { enc } : {}),
     ...(voice ? { voice } : {}),
@@ -2659,6 +2672,7 @@ function chatBuildForward(list, ids, me, target, centerId, opts) {
     const location = chatLocationOf(m);
     const plan = albumPlan.get(String(m.id));
     const file = m.file ? { ...m.file } : null; // URL qayta ishlatiladi
+    if (file) delete file.poster; // poster faqat E2EE payload da
     if (voice && file) file.voice = voice;
     else if (file && file.voice) delete file.voice;
     if (videoNote && file) file.videoNote = videoNote;

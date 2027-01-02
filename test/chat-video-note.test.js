@@ -110,3 +110,33 @@ test('videoNote: validateFile va server forward meta ni saqlaydi', () => {
   assert.equal(r.messages[0].asDocument, false);
   assert.equal(r.messages[0].albumId, null);
 });
+
+test('poster: plaintext poster serverda saqlanmaydi/qaytmaydi (faqat E2EE payload)', () => {
+  const poster = 'data:image/jpeg;base64,Zmlyc3QtZnJhbWU=';
+  // videoNote meta ortiqcha poster maydonini tashlaydi.
+  assert.deepEqual(
+    chatVideoNoteMeta({ duration: 5, shape: 'circle', poster }, videoFile),
+    { duration: 5, shape: 'circle' });
+  // Normalize: message.poster va file.poster chiqib ketadi.
+  const m = chatNormalizeVideoNote({
+    ...JSON.parse(JSON.stringify(vnMsg)), poster, videoNote: undefined,
+    file: { ...videoFile, poster,
+      videoNote: { duration: 5, shape: 'circle', poster } }
+  });
+  assert.equal(m.poster, undefined);
+  assert.equal(m.file.poster, undefined);
+  assert.deepEqual(m.videoNote, { duration: 5, shape: 'circle' });
+  assert.deepEqual(m.file.videoNote, m.videoNote);
+  // validateFile poster ni qabul qilmaydi.
+  const f = chatValidateFile({ ...videoFile, poster,
+    videoNote: { duration: 5, shape: 'circle' } });
+  assert.equal(f.poster, undefined);
+  // Ro'yxat (chatMessagesOf) ham poster siz qaytadi.
+  const out = chatMessagesOf(centerWith([{
+    ...JSON.parse(JSON.stringify(vnMsg)), poster,
+    file: { ...videoFile, poster }
+  }]));
+  assert.equal(out[0].poster, undefined);
+  assert.equal(out[0].file.poster, undefined);
+  assert.ok(!JSON.stringify(out).includes('first-frame'));
+});
