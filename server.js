@@ -893,6 +893,54 @@ function chatVoicePreview(msg) {
   const voice = chatVoiceOf(msg);
   return voice ? '🎤 Ovozli xabar (' + chatVoiceDurationLabel(voice.duration) + ')' : null;
 }
+// Dumaloq video xabar (Telegramdek, umumiy protokol):
+// message.videoNote={duration,shape} VA file.videoNote — ikkalasi
+// bir xil nusxa. duration 0..31 ga clamp (yozuv maks 30s),
+// shape whitelist: circle|square|rect (noma'lum -> circle).
+// Fayl video/* bo'lishi shart; meta ochiq (E2EE da ham ko'rinadi,
+// shifr fayl MIME si video/* saqlanadi), mazmun shifrlangan.
+const CHAT_VIDEO_NOTE_SHAPES = ['circle', 'square', 'rect'];
+const CHAT_VIDEO_NOTE_MAX_DURATION = 31;
+function chatVideoNoteMeta(src, file) {
+  const v = (src && typeof src === 'object' && !Array.isArray(src)) ? src : null;
+  if (!v) return null;
+  const type = String((file && file.type) || '').toLowerCase();
+  if (!file || !type.startsWith('video/')) return null;
+  const raw = Number(v.duration);
+  if (!Number.isFinite(raw) || raw <= 0) return null;
+  const duration = Math.round(
+    Math.min(CHAT_VIDEO_NOTE_MAX_DURATION, Math.max(0, raw)) * 10) / 10;
+  if (!(duration > 0)) return null;
+  const shape = CHAT_VIDEO_NOTE_SHAPES.includes(String(v.shape || ''))
+    ? String(v.shape) : 'circle';
+  return { duration, shape };
+}
+function chatVideoNoteOf(m) {
+  if (!m || typeof m !== 'object') return null;
+  return chatVideoNoteMeta(m.videoNote || (m.file && m.file.videoNote), m.file);
+}
+function chatNormalizeVideoNote(m) {
+  if (m && typeof m === 'object') {
+    const videoNote = chatVideoNoteOf(m);
+    if (videoNote) {
+      m.videoNote = videoNote;
+      if (m.file && typeof m.file === 'object') {
+        m.file = { ...m.file, videoNote };
+      }
+    } else {
+      delete m.videoNote;
+      if (m.file && typeof m.file === 'object' && m.file.videoNote) {
+        m.file = { ...m.file };
+        delete m.file.videoNote;
+      }
+    }
+  }
+  return m;
+}
+// Preview (kontakt/Bildirishnomalar/FCM): aynan 'Video xabar'.
+function chatVideoNotePreview(msg) {
+  return chatVideoNoteOf(msg) ? 'Video xabar' : null;
+}
 // Joylashuv (Telegramdek): message.location = {lat, lng, label?}.
 // Koordinata aniq son bo'lishi shart (lat -90..90, lng -180..180),
 // label ixtiyoriy qisqa matn. Buzilgan qiymat null — xabar
@@ -1174,7 +1222,8 @@ function chatNormalizeEnc(m) {
       if (m.file && typeof m.file === 'object') {
         const type = String(m.file.type || '').toLowerCase();
         m.file = { ...m.file, name: 'e2ee.bin',
-          type: type.startsWith('audio/') ? type : 'application/octet-stream' };
+          type: (type.startsWith('audio/') || type.startsWith('video/'))
+            ? type : 'application/octet-stream' };
       }
     }
   }
@@ -1236,6 +1285,7 @@ function chatKeysForTargets(keys, targets, allowedKeys) {
 // Push/preview matni: enc xabarda hech qachon plaintext/fayl nomi.
 function chatNotifyBody(message) {
   if (chatIsEnc(message)) {
+    if (chatVideoNoteOf(message)) return 'Video xabar';
     return chatVoiceOf(message) ? '🎤 Ovozli xabar' : 'Yangi xabar';
   }
   return null;
@@ -1291,7 +1341,7 @@ function chatRawMessagesOf(center) {
   const chat = settingsOf(center).chat;
   const list = chat && Array.isArray(chat.messages) ? chat.messages : [];
   return list.filter(m => m && typeof m === 'object' && m.id && m.from && m.to)
-    .slice(-1000).map(m => chatNormalizeForwarded(chatNormalizeLocation(chatNormalizeVoice(chatNormalizeAlbum(chatNormalizeEnc(m))))));
+    .slice(-1000).map(m => chatNormalizeForwarded(chatNormalizeLocation(chatNormalizeVideoNote(chatNormalizeVoice(chatNormalizeAlbum(chatNormalizeEnc(m)))))));
 }
 // O'qishda muddati o'tganlar ko'rinmaydi; yozuv yo'lida
 // (saveChatMessages) ular JSON dan ham butunlay tozalanadi.
@@ -1498,8 +1548,12 @@ function chatContactStats(contacts, messages, me, disappearing) {
       c.lastAt = m.createdAt || null;
       const enc = chatIsEnc(m);
       const voiceText = chatVoicePreview(m);
-      const norm = chatNormalizeVoice({ ...m, file: m.file ? { ...m.file } : null });
+      const videoNoteText = chatVideoNotePreview(m);
+      const norm = chatNormalizeVideoNote(chatNormalizeVoice(
+        { ...m, file: m.file ? { ...m.file } : null }));
+      // videoNote meta ochiq: enc bo'lsa ham preview 'Video xabar'.
       c.lastText = chatIsSystem(m) ? chatSystemText(m)
+        : videoNoteText ? videoNoteText
         : enc ? CHAT_E2EE_PREVIEW
         : albumText || voiceText || m.text || chatLocationPreview(m) ||
           (m.file ? (m.file.name || 'Fayl') : '');
@@ -1508,12 +1562,15 @@ function chatContactStats(contacts, messages, me, disappearing) {
         // enc: fayl nomi/url previewga chiqmaydi, faqat umumiy shakl
         file: enc
           ? (norm.file ? { name: 'e2ee.bin',
-              type: String(norm.file.type || '').startsWith('audio/')
+              type: (String(norm.file.type || '').startsWith('audio/') ||
+                String(norm.file.type || '').startsWith('video/'))
                 ? norm.file.type : 'application/octet-stream',
-              size: norm.file.size || 0 } : null)
+              size: norm.file.size || 0,
+              ...(norm.videoNote ? { videoNote: norm.videoNote } : {}) } : null)
           : (norm.file || null),
         createdAt: m.createdAt || null,
         voice: norm.voice || null,
+        videoNote: norm.videoNote || null,
         location: enc ? null : chatLocationOf(m),
         forwardedFrom: enc ? null : chatForwardedFromMeta(m.forwardedFrom),
         e2ee: enc,
@@ -1547,6 +1604,7 @@ function chatValidateFile(file) {
   // file.voice (CRM eski shakli) saqlanadi — send uni kanonik
   // message.voice bilan birga normallashtiradi.
   if (file.voice && typeof file.voice === 'object') out.voice = file.voice;
+  if (file.videoNote && typeof file.videoNote === 'object') out.videoNote = file.videoNote;
   return out;
 }
 async function chatTarget(req, res, role, id, knownParent) {
@@ -1680,7 +1738,7 @@ function chatApplyEdit(list, messageId, parentId, centerId, rawText, nowIso, raw
       (msg.centerId && String(msg.centerId) !== String(centerId))) {
     return { error: 'not_found' };
   }
-  if (msg.file || chatVoiceOf(msg) || chatLocationOf(msg) ||
+  if (msg.file || chatVoiceOf(msg) || chatVideoNoteOf(msg) || chatLocationOf(msg) ||
       (!chatIsEnc(msg) && chatForwardedFromMeta(msg.forwardedFrom)) ||
       (typeof msg.albumId === 'string' && msg.albumId.trim())) {
     return { error: 'not_text' };
@@ -1695,7 +1753,7 @@ function chatApplyEdit(list, messageId, parentId, centerId, rawText, nowIso, raw
     msg.text = '';
     delete msg.forwardedFrom;
     msg.editedAt = nowIso || new Date().toISOString();
-    return { message: chatNormalizeVoice(msg) };
+    return { message: chatNormalizeVideoNote(chatNormalizeVoice(msg)) };
   }
   // enc xabar plaintext bilan tahrirlanmaydi (sizib chiqmasin).
   if (chatIsEnc(msg)) return { error: 'bad_enc' };
@@ -1703,7 +1761,7 @@ function chatApplyEdit(list, messageId, parentId, centerId, rawText, nowIso, raw
   if (!text) return { error: 'empty' };
   msg.text = text;
   msg.editedAt = nowIso || new Date().toISOString();
-  return { message: chatNormalizeVoice(msg) };
+  return { message: chatNormalizeVideoNote(chatNormalizeVoice(msg)) };
 }
 // ===== Chat fayl dedup (Telegramdek) =====
 // Kalit: chat/<sha256>.<ext> — markaz/foydalanuvchi kalitda yo'q,
@@ -1965,7 +2023,7 @@ async function notifyAdminChat(message) {
         : file && String(file.type || '').startsWith('video/') ? 'video'
         : file && String(file.type || '').startsWith('image/') ? 'rasm' : 'fayl') + ' yubordi'
       : null;
-    const body = chatNotifyBody(message) ||
+    const body = chatNotifyBody(message) || chatVideoNotePreview(message) ||
       chatVoicePreview(message) || String(message.text || '').trim() ||
       chatLocationPreview(message) || albumBody || (file
       ? (!meta.asDocument && String(file.type || '').startsWith('image/') ? 'Rasm yubordi'
@@ -2006,7 +2064,7 @@ const chatUploadLimiter = rateLimit({ windowMs: 60 * 1000, max: 30, standardHead
 // mavjud xabar qaytadi (yangi yozuv yo'q), yo'qoladigan taymer
 // expiresAt qo'yadi. Admin bildirishnomasi kutilmaydi
 // (fire-and-forget) — push yozuvi xabar javobini sekinlashtirmaydi.
-async function createChatMessage(ctx, { role, id, text, file, voice, albumSource, clientId, location, forwardedFrom, enc }) {
+async function createChatMessage(ctx, { role, id, text, file, voice, videoNote, albumSource, clientId, location, forwardedFrom, enc }) {
   const me = chatMe(ctx.parent);
   const message = {
     id: crypto.randomUUID(),
@@ -2017,17 +2075,18 @@ async function createChatMessage(ctx, { role, id, text, file, voice, albumSource
     // forwardedFrom faqat payload ichida (serverda saqlanmaydi).
     text: enc ? '' : text,
     file: enc && file ? { ...file, name: 'e2ee.bin',
-      type: voice ? file.type : 'application/octet-stream' } : file,
+      type: (voice || videoNote) ? file.type : 'application/octet-stream' } : file,
     createdAt: new Date().toISOString(),
     ...(enc ? { enc } : {}),
     ...(voice ? { voice } : {}),
+    ...(videoNote ? { videoNote } : {}),
     ...(location && !enc ? { location } : {}),
     ...(forwardedFrom && !enc ? { forwardedFrom } : {}),
     ...(clientId ? { clientId } : {}),
     // Albom/hujjat maydonlari sanitizatsiya bilan saqlanadi va
     // javobda ham, pollda ham aynan shu ko'rinishda qaytadi.
     // Ovozli xabar albom bo'lmaydi.
-    ...(voice || location
+    ...(voice || videoNote || location
       ? { albumId: null, albumIndex: 0, albumCount: 1, asDocument: false }
       : chatAlbumMeta(albumSource)),
     readBy: [chatKey(me.role, me.id), me.id]
@@ -2206,10 +2265,23 @@ app.post('/api/chat/messages', requireConfig, auth, subscriptionGuard, chatLimit
     } else if (file && file.voice) {
       delete file.voice;
     }
+    // Dumaloq video xabar: videoNote message da ham, file da ham
+    // kelishi mumkin — saqlashda ikkala joyga ham yoziladi.
+    let videoNote = null;
+    const rawVideoNote = (req.body && req.body.videoNote != null)
+      ? req.body.videoNote
+      : (file && file.videoNote != null ? file.videoNote : null);
+    if (rawVideoNote != null) {
+      videoNote = chatVideoNoteMeta(rawVideoNote, file);
+      if (!videoNote) return res.status(400).json({ success: false, message: 'Video xabar noto‘g‘ri.' });
+      file.videoNote = videoNote;
+    } else if (file && file.videoNote) {
+      delete file.videoNote;
+    }
     const ctx = await chatTarget(req, res, role, id);
     if (!ctx) return;
     const created = await createChatMessage(ctx, {
-      role, id, text: location ? '' : text, file, voice, location, enc,
+      role, id, text: location ? '' : text, file, voice, videoNote, location, enc,
       albumSource: req.body,
       clientId: chatClientId(req.body && req.body.clientId)
     });
@@ -2400,11 +2472,14 @@ function chatBuildForward(list, ids, me, target, centerId, opts) {
   }
   const messages = sources.map((m, i) => {
     const voice = chatVoiceOf(m);
+    const videoNote = chatVideoNoteOf(m);
     const location = chatLocationOf(m);
     const plan = albumPlan.get(String(m.id));
     const file = m.file ? { ...m.file } : null; // URL qayta ishlatiladi
     if (voice && file) file.voice = voice;
     else if (file && file.voice) delete file.voice;
+    if (videoNote && file) file.videoNote = videoNote;
+    else if (file && file.videoNote) delete file.videoNote;
     const forwardedFrom = chatForwardedFromMeta(m.forwardedFrom) || {
       role: m.from.role, id: String(m.from.id),
       name: String(m.from.name || '').trim() || 'Foydalanuvchi'
@@ -2417,6 +2492,7 @@ function chatBuildForward(list, ids, me, target, centerId, opts) {
       text: plan ? plan.caption : String(m.text || ''),
       file,
       ...(voice ? { voice } : {}),
+      ...(videoNote ? { videoNote } : {}),
       ...(location ? { location } : {}),
       forwardedFrom,
       createdAt: new Date(baseTime + i).toISOString(),
@@ -2425,7 +2501,7 @@ function chatBuildForward(list, ids, me, target, centerId, opts) {
       albumId: plan ? plan.albumId : null,
       albumIndex: plan ? plan.albumIndex : 0,
       albumCount: plan ? plan.albumCount : 1,
-      asDocument: m.asDocument === true,
+      asDocument: videoNote ? false : m.asDocument === true,
       readBy: [chatKey(me.role, me.id), String(me.id)]
     };
   });
@@ -2730,6 +2806,16 @@ app.post('/api/chat/send-file', requireConfig, auth, subscriptionGuard, chatUplo
         voice = chatVoiceMeta(rawVoice, { type: req.file.mimetype });
         if (!voice) return res.status(400).json({ success: false, message: 'Ovozli xabar noto‘g‘ri.' });
       }
+      // Dumaloq video meta ham yuklashdan oldin tekshiriladi.
+      let videoNote = null;
+      if (body.videoNote != null && body.videoNote !== '') {
+        let rawVideoNote = body.videoNote;
+        if (typeof rawVideoNote === 'string') {
+          try { rawVideoNote = JSON.parse(rawVideoNote); } catch { rawVideoNote = null; }
+        }
+        videoNote = chatVideoNoteMeta(rawVideoNote, { type: req.file.mimetype });
+        if (!videoNote) return res.status(400).json({ success: false, message: 'Video xabar noto‘g‘ri.' });
+      }
       const ctx = await chatTarget(req, res, role, id, parent);
       if (!ctx) return;
       // Retry: xabar allaqachon bor bo'lsa upload ham, yozuv ham yo'q.
@@ -2744,13 +2830,14 @@ app.post('/api/chat/send-file', requireConfig, auth, subscriptionGuard, chatUplo
           });
         }
       }
-      const asDocument = !voice &&
+      const asDocument = !voice && !videoNote &&
         (body.asDocument === '1' || body.asDocument === 'true' || body.asDocument === true);
       const file = await storeChatUpload(req.file.buffer,
         req.file.originalname, req.file.mimetype, asDocument);
       if (voice) file.voice = voice;
+      if (videoNote) file.videoNote = videoNote;
       const created = await createChatMessage(ctx, {
-        role, id, text, file, voice, clientId, enc,
+        role, id, text, file, voice, videoNote, clientId, enc,
         albumSource: {
           albumId: typeof body.albumId === 'string' ? body.albumId : null,
           albumIndex: Number(body.albumIndex),
@@ -3041,7 +3128,7 @@ function parentChatNotifications(center, parent) {
     if (meta.albumId && meta.albumIndex > 0) continue;
     const fromKey = chatKey(m.from.role, m.from.id);
     const prev = bySender.get(fromKey);
-    const body = chatNotifyBody(m) || chatVoicePreview(m) ||
+    const body = chatNotifyBody(m) || chatVideoNotePreview(m) || chatVoicePreview(m) ||
       String(m.text || '').trim() || chatLocationPreview(m) ||
       (m.file ? 'Fayl yubordi' : 'Yangi xabar');
     if (!prev) {
@@ -3305,6 +3392,12 @@ module.exports.chatVoicePreview = chatVoicePreview;
 module.exports.chatVoiceDurationLabel = chatVoiceDurationLabel;
 module.exports.chatVoiceOf = chatVoiceOf;
 module.exports.chatNormalizeVoice = chatNormalizeVoice;
+module.exports.chatVideoNoteMeta = chatVideoNoteMeta;
+module.exports.chatVideoNotePreview = chatVideoNotePreview;
+module.exports.chatVideoNoteOf = chatVideoNoteOf;
+module.exports.chatNormalizeVideoNote = chatNormalizeVideoNote;
+module.exports.CHAT_VIDEO_NOTE_SHAPES = CHAT_VIDEO_NOTE_SHAPES;
+module.exports.CHAT_VIDEO_NOTE_MAX_DURATION = CHAT_VIDEO_NOTE_MAX_DURATION;
 module.exports.chatConvKey = chatConvKey;
 module.exports.CHAT_ROLES = CHAT_ROLES;
 module.exports.chatDisappearingSeconds = chatDisappearingSeconds;
