@@ -2187,6 +2187,9 @@ app.get('/api/chat/messages', requireConfig, auth, subscriptionGuard, async (req
     const me = chatMe(ctx.parent);
     const myKey = chatKey(me.role, me.id);
     const otherKey = chatKey(role, id);
+    // Presence messages javobida ham: suhbatdosh ilovani yopsa
+    // ochiq suhbatda online ~1s da o'chadi.
+    const presencePromise = fetchPresenceMap(ctx.parent._adminId);
     // Tez yo'l: o'qilgan belgilash ham, muddati o'tgan tozalash
     // ham kerak bo'lmasa snapshot qaytadi — poll write-navbatda
     // turib yuborishni (soat) orqada qoldirmaydi.
@@ -2204,7 +2207,9 @@ app.get('/api/chat/messages', requireConfig, auth, subscriptionGuard, async (req
       const timer0 = disappearing0[chatConvKey(me.role, me.id, role, id)] || 0;
       return res.json({
         success: true, me, messages: thread0,
-        contact: { ...ctx.contact, disappearing: timer0 },
+        contact: applyPresenceToContacts(
+          [{ ...ctx.contact, disappearing: timer0 }],
+          await presencePromise)[0],
         disappearing: timer0, timer: timer0
       });
     }
@@ -2228,7 +2233,9 @@ app.get('/api/chat/messages', requireConfig, auth, subscriptionGuard, async (req
     const timer = (disappearing || {})[chatConvKey(me.role, me.id, role, id)] || 0;
     return res.json({
       success: true, me, messages: thread,
-      contact: { ...ctx.contact, disappearing: timer },
+      contact: applyPresenceToContacts(
+        [{ ...ctx.contact, disappearing: timer }],
+        await presencePromise)[0],
       disappearing: timer, timer
     });
   } catch (e) {
