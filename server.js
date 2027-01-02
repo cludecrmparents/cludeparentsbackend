@@ -1337,10 +1337,48 @@ function chatPurgeExpired(list, nowMs) {
   }
   return removed;
 }
+// Ikkala tomon uchun o'chirilgan xabarlar tombstone ro'yxati:
+// telegramsettings.chat.deleted = [messageId...], cap 500.
+// Boshqa panel eski snapshotni butun chat bilan qayta yozib
+// yuborsa ham (unconditional whole-chat save race) o'chirilgan
+// xabar qaytib chiqmaydi: har o'qish (GET) va har saqlash shu
+// ro'yxat bilan filtrlaydi, ro'yxatning o'zi saqlanib qoladi.
+const CHAT_DELETED_CAP = 500;
+function chatDeletedIdsOf(chat) {
+  const raw = chat && Array.isArray(chat.deleted) ? chat.deleted : [];
+  const seen = new Set();
+  const out = [];
+  for (const v of raw) {
+    const id = String(v == null ? '' : v).trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out.slice(-CHAT_DELETED_CAP);
+}
+function chatMergeDeletedIds(prev, added) {
+  return chatDeletedIdsOf({ deleted: [...(prev || []), ...(added || [])] });
+}
+function chatFilterTombstoned(list, deletedIds) {
+  const gone = new Set((deletedIds || []).map(String));
+  if (!gone.size) return list || [];
+  return (list || []).filter(m => !(m && gone.has(String(m.id))));
+}
+// Saqlangan JSON ichida tombstone xabar hali yotibdimi (boshqa
+// panel eski snapshot yozgan) — bo'lsa keyingi saqlash tozalaydi.
+function chatHasTombstoned(center) {
+  const chat = settingsOf(center).chat;
+  if (!chat || !Array.isArray(chat.messages)) return false;
+  const gone = new Set(chatDeletedIdsOf(chat));
+  return gone.size > 0 &&
+    chat.messages.some(m => m && gone.has(String(m.id)));
+}
 function chatRawMessagesOf(center) {
   const chat = settingsOf(center).chat;
   const list = chat && Array.isArray(chat.messages) ? chat.messages : [];
-  return list.filter(m => m && typeof m === 'object' && m.id && m.from && m.to)
+  const deleted = new Set(chatDeletedIdsOf(chat));
+  return list.filter(m => m && typeof m === 'object' && m.id && m.from && m.to &&
+      !deleted.has(String(m.id)))
     .slice(-1000).map(m => chatNormalizeForwarded(chatNormalizeLocation(chatNormalizeVideoNote(chatNormalizeVoice(chatNormalizeAlbum(chatNormalizeEnc(m)))))));
 }
 // O'qishda muddati o'tganlar ko'rinmaydi; yozuv yo'lida
@@ -1400,30 +1438,71 @@ function chatWrite(centerId, fn) {
   chatWriteQueues.set(centerId, run.catch(() => {}));
   return run;
 }
-async function saveChatMessages(centerId, mutate) {
-  return chatWrite(String(centerId), async () => {
+// Markaz qatorini conditional update bilan yozadi: o'qilgan
+// updatedat o'zgarmagan bo'lsagina PATCH o'tadi. Parallel yozuv
+// (boshqa panel/backend) updatedat ni o'zgartirib ulgursa PATCH
+// 0 qator qaytaradi — yangi holat qayta o'qilib, build qayta
+// ishlaydi (mutate lar idempotent yozilgan), jami 3 urinish.
+// build(fresh) -> {settings, result} yoki {result} (yozuvsiz).
+const CHAT_SAVE_MAX_ATTEMPTS = 3;
+function chatNextUpdatedAt(prev) {
+  const now = Date.now();
+  const prevMs = Date.parse(prev || '');
+  return new Date(Number.isFinite(prevMs) && prevMs >= now
+    ? prevMs + 1 : now).toISOString();
+}
+async function updateCenterSettings(centerId, build) {
+  for (let attempt = 1; attempt <= CHAT_SAVE_MAX_ATTEMPTS; attempt++) {
     const fresh = await one('admincustomers', centerId);
     if (!fresh) throw new Error('Markaz topilmadi.');
-    const settings = settingsOf(fresh);
-    const oldChat = (settings.chat && typeof settings.chat === 'object' && !Array.isArray(settings.chat))
-      ? settings.chat : {};
-    const messages = chatRawMessagesOf(fresh);
-    // O'qish/yozish har safar muddati o'tganlarni tozalaydi.
-    const purged = chatPurgeExpired(messages);
-    const state = { disappearing: chatDisappearingMap(oldChat),
-      keys: chatKeysMap(oldChat) };
-    const result = mutate(messages, state);
-    if (result === false && !purged) {
-      return { messages, changed: false, disappearing: state.disappearing };
-    }
-    const next = messages.slice(-1000);
-    const chat = { ...oldChat, messages: next, disappearing: chatDisappearingMap(state), keys: chatKeysMap(oldChat) };
-    const { error } = await supabase.from('admincustomers')
-      .update({ telegramsettings: { ...settings, chat }, updatedat: new Date().toISOString() })
+    const built = build(fresh);
+    if (!built || !built.settings) return built ? built.result : undefined;
+    let q = supabase.from('admincustomers')
+      .update({ telegramsettings: built.settings,
+        updatedat: chatNextUpdatedAt(fresh.updatedat) })
       .eq('id', String(centerId));
+    q = fresh.updatedat
+      ? q.eq('updatedat', fresh.updatedat)
+      : q.is('updatedat', null);
+    const { data, error } = await q.select('id');
     if (error) throw new Error(error.message);
-    return { messages: next, changed: true, disappearing: chat.disappearing };
-  });
+    if (data && data.length) return built.result;
+    // 0 qator: parallel yozuv oldin ulgurdi — qayta o'qib urinamiz.
+  }
+  throw new Error('Chat saqlanmadi (parallel yozuv). Qayta urining.');
+}
+async function saveChatMessages(centerId, mutate) {
+  return chatWrite(String(centerId), () =>
+    updateCenterSettings(centerId, (fresh) => {
+      const settings = settingsOf(fresh);
+      const oldChat = (settings.chat && typeof settings.chat === 'object' && !Array.isArray(settings.chat))
+        ? settings.chat : {};
+      const oldDeleted = chatDeletedIdsOf(oldChat);
+      const storedTombstoned = chatHasTombstoned(fresh);
+      const messages = chatRawMessagesOf(fresh);
+      // O'qish/yozish har safar muddati o'tganlarni tozalaydi.
+      const purged = chatPurgeExpired(messages);
+      const state = { disappearing: chatDisappearingMap(oldChat),
+        keys: chatKeysMap(oldChat), deleted: [...oldDeleted] };
+      const result = mutate(messages, state);
+      // Tombstone: eski ro'yxat + mutate qo'shgani, cap 500;
+      // xabarlar har saqlashda shu ro'yxat bilan filtrlanadi.
+      const deleted = chatMergeDeletedIds(oldDeleted, state.deleted);
+      const next = chatFilterTombstoned(messages, deleted).slice(-1000);
+      const tombstoneChanged = deleted.length !== oldDeleted.length ||
+        deleted.some((id, i) => id !== oldDeleted[i]);
+      if (result === false && !purged && !storedTombstoned &&
+          !tombstoneChanged) {
+        return { result: { messages: next, changed: false,
+          disappearing: state.disappearing, deleted } };
+      }
+      const chat = { ...oldChat, messages: next, deleted,
+        disappearing: chatDisappearingMap(state),
+        keys: chatKeysMap(oldChat) };
+      return { settings: { ...settings, chat },
+        result: { messages: next, changed: true,
+          disappearing: chat.disappearing, deleted } };
+    }));
 }
 async function chatRows(table, adminId) {
   try {
@@ -1723,7 +1802,10 @@ function chatApplyDelete(list, ids, parentId, centerId, forBoth) {
   if (gone.length) {
     chatFixAlbumsAfterDelete(universe, gone, parentId, centerId, !!forBoth);
   }
-  return { deleted, removed };
+  // forBoth da o'chgan id lar tombstone bo'ladi (chat.deleted) —
+  // eski snapshot qayta yozilsa ham xabar qaytib chiqmaydi.
+  return { deleted, removed,
+    tombstones: forBoth ? [...deleted] : [] };
 }
 // Tahrirlash: FAQAT sof matn xabari, faqat o'z xabari (from
 // parent:<id>), tizim xabari emas. Ovoz/rasm/fayl/albom captioni
@@ -1961,7 +2043,8 @@ app.get('/api/chat/messages', requireConfig, auth, subscriptionGuard, async (req
     // ham kerak bo'lmasa snapshot qaytadi — poll write-navbatda
     // turib yuborishni (soat) orqada qoldirmaydi.
     const snapshot = chatMessagesOf(ctx.center);
-    const hasExpired = chatRawMessagesOf(ctx.center).length !== snapshot.length;
+    const hasExpired = chatRawMessagesOf(ctx.center).length !== snapshot.length ||
+      chatHasTombstoned(ctx.center);
     if (!hasExpired &&
         !chatThreadNeedsReadMark(snapshot, me, { role, id })) {
       const thread0 = snapshot.filter(m => {
@@ -2122,19 +2205,17 @@ app.post('/api/chat/keys', requireConfig, auth, subscriptionGuard, chatLimiter, 
     const parent = await currentParent(req, res);
     if (!parent) return;
     const centerId = String(parent._adminId || '');
-    await chatWrite(centerId, async () => {
-      const fresh = await one('admincustomers', centerId);
-      if (!fresh) throw new Error('Markaz topilmadi.');
+    await chatWrite(centerId, () => updateCenterSettings(centerId, (fresh) => {
       const settings = settingsOf(fresh);
       const oldChat = (settings.chat && typeof settings.chat === 'object' &&
         !Array.isArray(settings.chat)) ? settings.chat : {};
       const keys = chatRegisterKey(oldChat.keys, 'parent', parent.id, deviceId, publicKey);
-      const { error } = await supabase.from('admincustomers')
-        .update({ telegramsettings: { ...settings, chat: { ...oldChat, keys } },
-          updatedat: new Date().toISOString() })
-        .eq('id', centerId);
-      if (error) throw new Error(error.message);
-    });
+      const deleted = chatDeletedIdsOf(oldChat);
+      const messages = chatFilterTombstoned(
+        Array.isArray(oldChat.messages) ? oldChat.messages : [], deleted);
+      return { settings: { ...settings,
+        chat: { ...oldChat, messages, deleted, keys } } };
+    }));
     return res.json({ success: true, me: { role: 'parent', id: String(parent.id) } });
   } catch (e) {
     console.error('Chat keys:', e.message);
@@ -2991,11 +3072,15 @@ app.post('/api/chat/messages/delete', requireConfig, auth, subscriptionGuard, ch
     }
     const parent = await currentParent(req, res);
     if (!parent) return;
-    const forBoth = !!(req.body && req.body.forBoth === true);
+    const forBoth = !!(req.body &&
+      (req.body.forBoth === true || req.body.forEveryone === true));
     const centerId = String(parent._adminId || '');
     let result = { deleted: [], removed: [] };
-    const saved = await saveChatMessages(centerId, (list) => {
+    const saved = await saveChatMessages(centerId, (list, state) => {
       result = chatApplyDelete(list, ids, parent.id, centerId, forBoth);
+      if (result.tombstones && result.tombstones.length) {
+        state.deleted.push(...result.tombstones);
+      }
       if (!result.deleted.length) return false; // o'zgarish yo'q — yozmaymiz
       return true;
     });
@@ -3003,7 +3088,7 @@ app.post('/api/chat/messages/delete', requireConfig, auth, subscriptionGuard, ch
     // faqat eski noyob kalit bo'lsa; qolgan xabarlarda havola
     // bo'lsa (albom egizagi) fayl saqlanadi.
     await deleteChatFilesFromR2(result.removed, saved.messages, centerId);
-    return res.json({ success: true, deleted: result.deleted, count: result.deleted.length, forBoth });
+    return res.json({ success: true, deleted: result.deleted, count: result.deleted.length, forBoth, forEveryone: forBoth });
   } catch (e) {
     console.error('Chat delete:', e.message);
     res.status(500).json({ success: false, message: 'Xabarlar o‘chirilmadi.' });
@@ -3325,15 +3410,17 @@ app.post('/api/parent/fcm-token', requireConfig, auth, subscriptionGuard, async 
     if (!parent) return;
     const centerId = String(parent._adminId || req.parent.parentAdminId || '');
     // Chat yozuvi bilan bir vaqtda tushib qolmasligi uchun navbatda.
-    await chatWrite(centerId, async () => {
-      const fresh = await one('admincustomers', centerId);
-      if (!fresh) throw new Error('Markaz topilmadi.');
+    await chatWrite(centerId, () => updateCenterSettings(centerId, (fresh) => {
       const next = mergeParentFcmToken(settingsOf(fresh), parent.id, token);
-      const { error } = await supabase.from('admincustomers')
-        .update({ telegramsettings: next, updatedat: new Date().toISOString() })
-        .eq('id', centerId);
-      if (error) throw new Error(error.message);
-    });
+      const chat = (next.chat && typeof next.chat === 'object' &&
+        !Array.isArray(next.chat)) ? next.chat : null;
+      if (chat) {
+        const deleted = chatDeletedIdsOf(chat);
+        next.chat = { ...chat, deleted, messages: chatFilterTombstoned(
+          Array.isArray(chat.messages) ? chat.messages : [], deleted) };
+      }
+      return { settings: next };
+    }));
     return res.json({ success: true });
   } catch (e) {
     console.error('Parent FCM token:', e.message);
@@ -3377,6 +3464,13 @@ module.exports.chatDeleteIds = chatDeleteIds;
 module.exports.chatMessageDeletable = chatMessageDeletable;
 module.exports.chatDeletedFor = chatDeletedFor;
 module.exports.chatApplyDelete = chatApplyDelete;
+module.exports.chatDeletedIdsOf = chatDeletedIdsOf;
+module.exports.chatMergeDeletedIds = chatMergeDeletedIds;
+module.exports.chatFilterTombstoned = chatFilterTombstoned;
+module.exports.chatHasTombstoned = chatHasTombstoned;
+module.exports.CHAT_DELETED_CAP = CHAT_DELETED_CAP;
+module.exports.CHAT_SAVE_MAX_ATTEMPTS = CHAT_SAVE_MAX_ATTEMPTS;
+module.exports.chatNextUpdatedAt = chatNextUpdatedAt;
 module.exports.r2ChatKeyFromUrl = r2ChatKeyFromUrl;
 module.exports.chatFileSha256 = chatFileSha256;
 module.exports.chatDedupKey = chatDedupKey;
