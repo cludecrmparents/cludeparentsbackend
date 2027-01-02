@@ -13,6 +13,7 @@ const { makeCachedFetch, getCacheStats } = require('./utils/supabaseCache');
 const { getBuildInfo } = require('./utils/buildInfo');
 const journalSvc = require('./utils/journal');
 const homeworkSvc = require('./utils/homework');
+const examListSvc = require('./utils/exam-list');
 const parentNotif = require('./utils/parentNotifications');
 const rankingSvc = require('./utils/ranking');
 
@@ -315,8 +316,25 @@ function studentJournal(center, studentId, childGroups, allGroups) {
 function childHomework(center, studentId, childGroups, allGroups) {
   const groupIds = new Set((childGroups || []).map(idOf));
   const groupById = new Map((allGroups || []).map(g => [idOf(g), g]));
-  return homeworkSvc.homeworkListView(
+  const view = homeworkSvc.homeworkListView(
     center, studentId, groupIds, groupById, tashkentDay(new Date()));
+  // Imtihon nusxasi sifatida saqlangan uy vazifasi ota-ona
+  // ro'yxatida chiqmaydi (savollari imtihonda bor; yozuv
+  // o'chirilmaydi). Students paneli bilan bir xil aniqlash:
+  // convertedFromHomework bog'lanishi yoki guruh+sarlavha+
+  // savol matnlari mosligi (utils/exam-list).
+  const examsRaw = settingsOf(center).exams;
+  const keptHomeworkIds = new Set(examListSvc.filterExamCopyHomework(
+    homeworkSvc.homeworkOf(center).assignments,
+    Array.isArray(examsRaw) ? examsRaw : [])
+    .map(a => String(a.id)));
+  const assignments = view.assignments
+    .filter(a => keptHomeworkIds.has(String(a.id)));
+  return { ...view,
+    pendingCount: assignments.filter(x => x.status === 'not_submitted').length,
+    overdueCount: assignments.filter(x => x.overdue).length,
+    checkingCount: assignments.filter(x => x.status === 'submitted').length,
+    assignments };
 }
 
 async function childDashboard(student) {
