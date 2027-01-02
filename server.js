@@ -2013,15 +2013,15 @@ function r2ChatKeyFromUrl(url, publicUrl, centerId) {
 // sentbyrole=role, title='presence', message='<role>:<personId>',
 // type='presence', isread=true, isactive=false, expiresat=+365 kun.
 // Heartbeat har panelda (faqat chatda emas) 25 soniyada keladi;
-// oxirgi heartbeat 90 soniyadan eski bo'lmasa odam online.
-const PRESENCE_ONLINE_MS = 90 * 1000;
+// oxirgi heartbeat 30 soniyadan eski bo'lmasa odam online.
+const PRESENCE_ONLINE_MS = 30 * 1000;
 // Offline yozuv (ilova/tab yopilganda pagehide beacon):
 // message='<role>:<id>|off:<ms>', createdat/updatedat 151s
 // orqaga suriladi — eski 150s oynali panel ham darhol offline
 // ko'radi, yangi panel lastSeen ni aniq off vaqtidan oladi va
 // online=false qiladi. Fon tabda beacon yuborilmaydi (ochiq
-// tab heartbeat bilan online qoladi); beacon yetmasa 90s
-// oyna tugagach offline bo'ladi (yashirin taymer ~60s).
+// tab heartbeat bilan online qoladi); beacon yetmasa 30s
+// oyna tugagach offline bo'ladi (heartbeat 10s).
 const PRESENCE_OFFLINE_BACKDATE_MS = 151 * 1000;
 function presenceId(centerId, role, personId) {
   const hex = crypto.createHash('sha256')
@@ -2121,7 +2121,7 @@ app.post('/api/presence/heartbeat', requireConfig, auth, subscriptionGuard, pres
   }
 });
 // Ilova/tab yopilganda pagehide beacon (fetch keepalive):
-// darhol offline, 90s oyna kutilmaydi. Fon tabda yuborilmaydi.
+// darhol offline, 30s oyna kutilmaydi. Fon tabda yuborilmaydi.
 app.post('/api/presence/offline', requireConfig, auth, subscriptionGuard, presenceLimiter, async (req, res) => {
   try {
     const parent = await currentParent(req, res);
