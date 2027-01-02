@@ -2152,18 +2152,20 @@ function chatFindByClientId(list, clientId, role, id) {
 }
 
 // Sidebar/menyu Chat badge'i uchun yengil hisob: faqat o'qilmagan
-// soni. Kontaktlar ro'yxati (teachers/students/staff + presence)
-// tortilmaydi — markaz qatori subscriptionGuard da allaqachon
-// o'qilgan (req._guardCenter), qo'shimcha Supabase so'rovi yo'q.
+// soni qaytadi (kontaktlar/preview/presence javobga kirmaydi).
 // Qoida chatContactStats bilan bir xil: tizim xabari, o'zi uchun
-// o'chirilgan va muddati o'tgan (chatMessagesOf) hisobga kirmaydi.
-function chatUnreadCount(messages, me) {
+// o'chirilgan, muddati o'tgan (chatMessagesOf) va endi kontakt
+// bo'lmagan yuboruvchi (o'chirilgan o'qituvchi/o'quvchi — badge
+// ochib bo'lmaydigan suhbatda qotib qolmasin) hisobga kirmaydi.
+function chatUnreadCount(messages, me, contactKeys) {
   const myKey = chatKey(me.role, me.id);
   let n = 0;
   for (const m of messages || []) {
     if (!m || !m.from || !m.to || chatIsSystem(m)) continue;
     if (chatKey(m.to.role, m.to.id) !== myKey) continue;
-    if (chatKey(m.from.role, m.from.id) === myKey) continue;
+    const fromKey = chatKey(m.from.role, m.from.id);
+    if (fromKey === myKey) continue;
+    if (contactKeys && !contactKeys.has(fromKey)) continue;
     if (chatDeletedFor(m, me.role, me.id)) continue;
     if (!chatIsReadBy(m, me.role, me.id)) n += 1;
   }
@@ -2174,13 +2176,16 @@ app.get('/api/chat/unread', requireConfig, auth, subscriptionGuard, async (req, 
   try {
     const parent = await currentParent(req, res);
     if (!parent) return;
-    const center = req._chatCenter || req._guardCenter ||
-      await one('admincustomers', parent._adminId);
-    if (!center) return res.status(404).json({ success: false, message: 'Markaz topilmadi.' });
+    // Markaz qatori guard dan keladi; teachers/students/staff
+    // qatorlari egress keshida (8s TTL) — 2s badge polli asosan
+    // keshga uriladi, presence umuman o'qilmaydi.
+    const data = await chatContactsData(parent, req._chatCenter);
+    if (!data) return res.status(404).json({ success: false, message: 'Markaz topilmadi.' });
+    const contactKeys = new Set(data.contacts.map(c => chatKey(c.role, c.id)));
     res.set('Cache-Control', 'no-store');
     return res.json({
       success: true,
-      unreadTotal: chatUnreadCount(chatMessagesOf(center), chatMe(parent))
+      unreadTotal: chatUnreadCount(chatMessagesOf(data.center), chatMe(parent), contactKeys)
     });
   } catch (e) {
     console.error('Chat unread:', e.message);

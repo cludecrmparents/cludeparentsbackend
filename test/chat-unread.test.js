@@ -59,14 +59,25 @@ test('unread hisobi kontaktlar unreadTotal i bilan mos', () => {
   assert.equal(total, 2);
 });
 
-test('route: auth + obuna guard, yengil (kontaktlar/presence yo\'q), no-store', () => {
+test('o\'chirilgan yuboruvchi badge ni qotirmaydi (kontaktlar ro\'yxatida yo\'q)', () => {
+  const messages = [
+    msg('1', { role: 'teacher', id: 'gone' }, me),
+    msg('2', { role: 'teacher', id: 't1' }, me)
+  ];
+  const keys = new Set(['teacher:t1', 'admin:c1']);
+  assert.equal(chatUnreadCount(messages, me, keys), 1);
+  // Kalitlar berilmasa eski xatti-harakat (hammasi sanaladi)
+  assert.equal(chatUnreadCount(messages, me), 2);
+});
+
+test('route: auth + obuna guard, yengil (presence/preview yo\'q), no-store', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   const route = src.slice(src.indexOf("app.get('/api/chat/unread'"),
     src.indexOf("app.get('/api/chat/contacts'"));
   assert.match(route, /requireConfig, auth, subscriptionGuard/);
   assert.match(route, /currentParent\(req, res\)/);
-  assert.match(route, /chatUnreadCount\(chatMessagesOf\(center\), chatMe\(parent\)\)/);
-  assert.doesNotMatch(route, /chatContactsData|fetchPresenceMap/);
+  assert.match(route, /chatUnreadCount\(chatMessagesOf\(data\.center\), chatMe\(parent\), contactKeys\)/);
+  assert.doesNotMatch(route, /fetchPresenceMap|chatContactStats/);
   assert.match(route, /Cache-Control', 'no-store'/);
 });
 
