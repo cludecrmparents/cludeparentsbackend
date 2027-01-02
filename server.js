@@ -896,10 +896,10 @@ function chatVoicePreview(msg) {
 // Dumaloq video xabar (Telegramdek, umumiy protokol):
 // message.videoNote={duration,shape} VA file.videoNote — ikkalasi
 // bir xil nusxa. duration 0..31 ga clamp (yozuv maks 30s),
-// shape whitelist: circle|square|rect (noma'lum -> circle).
+// shape whitelist: circle|square|rect|heart|hexagon (noma'lum -> circle).
 // Fayl video/* bo'lishi shart; meta ochiq (E2EE da ham ko'rinadi,
 // shifr fayl MIME si video/* saqlanadi), mazmun shifrlangan.
-const CHAT_VIDEO_NOTE_SHAPES = ['circle', 'square', 'rect'];
+const CHAT_VIDEO_NOTE_SHAPES = ['circle', 'square', 'rect', 'heart', 'hexagon'];
 const CHAT_VIDEO_NOTE_MAX_DURATION = 31;
 function chatVideoNoteMeta(src, file) {
   const v = (src && typeof src === 'object' && !Array.isArray(src)) ? src : null;

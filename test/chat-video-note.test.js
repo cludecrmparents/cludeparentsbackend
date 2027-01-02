@@ -23,6 +23,10 @@ test('videoNote meta: whitelist shape, duration 0..31 clamp, ortiqcha maydon tas
     { duration: 12.3, shape: 'square' });
   assert.deepEqual(chatVideoNoteMeta({ duration: 99, shape: 'rect' }, videoFile),
     { duration: 31, shape: 'rect' });
+  assert.deepEqual(chatVideoNoteMeta({ duration: 5, shape: 'heart' }, videoFile),
+    { duration: 5, shape: 'heart' });
+  assert.deepEqual(chatVideoNoteMeta({ duration: 5, shape: 'hexagon' }, videoFile),
+    { duration: 5, shape: 'hexagon' });
   assert.deepEqual(chatVideoNoteMeta({ duration: 5, shape: 'triangle' }, videoFile),
     { duration: 5, shape: 'circle' });
   assert.deepEqual(chatVideoNoteMeta({ duration: 5 }, videoFile),
