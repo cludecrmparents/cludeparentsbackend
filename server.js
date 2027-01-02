@@ -2151,6 +2151,43 @@ function chatFindByClientId(list, clientId, role, id) {
     chatKey(m.from.role, m.from.id) === chatKey(role, id)) || null;
 }
 
+// Sidebar/menyu Chat badge'i uchun yengil hisob: faqat o'qilmagan
+// soni. Kontaktlar ro'yxati (teachers/students/staff + presence)
+// tortilmaydi — markaz qatori subscriptionGuard da allaqachon
+// o'qilgan (req._guardCenter), qo'shimcha Supabase so'rovi yo'q.
+// Qoida chatContactStats bilan bir xil: tizim xabari, o'zi uchun
+// o'chirilgan va muddati o'tgan (chatMessagesOf) hisobga kirmaydi.
+function chatUnreadCount(messages, me) {
+  const myKey = chatKey(me.role, me.id);
+  let n = 0;
+  for (const m of messages || []) {
+    if (!m || !m.from || !m.to || chatIsSystem(m)) continue;
+    if (chatKey(m.to.role, m.to.id) !== myKey) continue;
+    if (chatKey(m.from.role, m.from.id) === myKey) continue;
+    if (chatDeletedFor(m, me.role, me.id)) continue;
+    if (!chatIsReadBy(m, me.role, me.id)) n += 1;
+  }
+  return n;
+}
+
+app.get('/api/chat/unread', requireConfig, auth, subscriptionGuard, async (req, res) => {
+  try {
+    const parent = await currentParent(req, res);
+    if (!parent) return;
+    const center = req._chatCenter || req._guardCenter ||
+      await one('admincustomers', parent._adminId);
+    if (!center) return res.status(404).json({ success: false, message: 'Markaz topilmadi.' });
+    res.set('Cache-Control', 'no-store');
+    return res.json({
+      success: true,
+      unreadTotal: chatUnreadCount(chatMessagesOf(center), chatMe(parent))
+    });
+  } catch (e) {
+    console.error('Chat unread:', e.message);
+    res.status(500).json({ success: false, message: "Ma'lumot yuklanmadi." });
+  }
+});
+
 app.get('/api/chat/contacts', requireConfig, auth, subscriptionGuard, async (req, res) => {
   try {
     const parent = await currentParent(req, res);
@@ -3622,6 +3659,7 @@ module.exports.studentCoinHistory = studentCoinHistory;
 module.exports.dedupeLessons = dedupeLessons;
 module.exports.chatMessagesOf = chatMessagesOf;
 module.exports.chatContactStats = chatContactStats;
+module.exports.chatUnreadCount = chatUnreadCount;
 module.exports.chatValidateFile = chatValidateFile;
 module.exports.CHAT_MAX_FILE_SIZE = CHAT_MAX_FILE_SIZE;
 module.exports.chatFileDisposition = chatFileDisposition;
